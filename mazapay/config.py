@@ -56,6 +56,18 @@ WATCH_INTERVAL_SECONDS = _int("MAZAPAY_WATCH_INTERVAL", 10)
 # A dedicated bridge wallet keeps this cheap; the residual limit (a broadcast
 # older than the window) is disclosed in the README.
 TX_SCAN_LIMIT = _int("MAZAPAY_TX_SCAN_LIMIT", 1000)
+# Swaps: the refund branch is a CLTV BLOCK HEIGHT (current tip + window), and
+# the refund spend's fee is explicit satoshis — the raw transaction is built
+# here and only signed by the wallet, so the fee must be stated up front.
+SWAP_REFUND_BLOCKS = _int("MAZAPAY_SWAP_REFUND_BLOCKS", 288)
+SWAP_FEE_SAT = _int("MAZAPAY_SWAP_FEE_SAT", 20000)
+# Blocks swept per reconcile tick when hunting for the counterparty's claim.
+# Bounded so one tick can never stall a request thread on a long backlog.
+SWAP_SCAN_BLOCKS_PER_TICK = _int("MAZAPAY_SWAP_SCAN_BLOCKS_PER_TICK", 64)
+# Confirmations required on the escrow funding before the swap counts as locked.
+SWAP_FUNDING_CONFIRMATIONS = _int("MAZAPAY_SWAP_FUNDING_CONFIRMATIONS", 1)
+# Chains the engine will quote against. MAZA is always the local leg.
+SWAP_TARGET_CHAINS = ("BTC", "LTC", "DOGE")
 # Empty MAZAPAY_MAZAD_RPC => MockChain (prototype/demo mode). Real mode points at
 # the canonical maza wallet RPC (MazaCoin/maza v0.16.3, Bitcoin Core fork) —
 # use the rpcport from the wallet's maza.conf.

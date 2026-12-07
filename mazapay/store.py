@@ -70,6 +70,35 @@ CREATE TABLE IF NOT EXISTS links (
     expires_at TEXT NOT NULL,        -- created_at + MAZAPAY_LINK_TTL_DAYS
     idempotency_key TEXT UNIQUE      -- optional merchant-supplied key
 );
+CREATE TABLE IF NOT EXISTS sw_swaps (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,               -- 'offer' (secret generated here) | 'accept' (hash given)
+    target_chain TEXT NOT NULL,
+    cp_pubkey TEXT NOT NULL,          -- counterparty claim pubkey (hex)
+    refund_address TEXT NOT NULL,     -- wallet-owned MAZA P2PKH refund destination
+    refund_pubkey TEXT NOT NULL,      -- wallet pubkey backing the refund branch (hex)
+    secret_hash TEXT NOT NULL,        -- SHA-256 preimage hash (hex)
+    secret TEXT,                      -- preimage (hex) when known
+    amount TEXT NOT NULL,             -- Decimal as string (never float)
+    satoshis INTEGER NOT NULL,
+    redeem_hex TEXT NOT NULL,         -- HTLC redeem script
+    address TEXT NOT NULL,            -- derived MAZA P2SH escrow address
+    locktime INTEGER NOT NULL,        -- refund branch CLTV block height
+    funding_txid TEXT,
+    funding_height INTEGER,          -- block height of the funding tx (spend-scan floor)
+    escrow_vout INTEGER,
+    escrow_value_sat INTEGER,
+    scan_height INTEGER,             -- highest height already swept for a spend
+    status TEXT NOT NULL,             -- awaiting_funding | locked | claimed |
+                                      -- refund_uncertain | refunded | expired_unfunded
+    refund_txid TEXT,
+    refund_intent_json TEXT,          -- unsigned intent recorded BEFORE broadcast
+    created_ts REAL NOT NULL,
+    updated_ts REAL,
+    claimed_ts REAL,
+    refunded_ts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_sw_swaps_status ON sw_swaps(status);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -685,3 +714,118 @@ def flip_link_status(
         if won:
             append_audit(conn, "link", link_id, event, {"to": to_status})
     return won
+
+
+# --- atomic swaps ------------------------------------------------------------
+# The swap engine never trusts a caller to describe its own escrow: the
+# redeem script, address and locktime are written once at creation and every
+# later write goes through swap_transition's compare-and-set, so two racing
+# reconcilers can never both drive a swap to refunded or both claim it.
+
+_SWAP_COLUMNS = frozenset(
+    {
+        "role", "target_chain", "cp_pubkey", "refund_address", "refund_pubkey",
+        "secret_hash", "secret", "amount", "satoshis", "redeem_hex", "address",
+        "locktime", "funding_txid", "funding_height", "escrow_vout",
+        "escrow_value_sat", "scan_height", "status", "refund_txid",
+        "refund_intent_json", "created_ts", "updated_ts", "claimed_ts",
+        "refunded_ts",
+    }
+)
+
+
+def create_swap(fields: Dict[str, Any]) -> Dict[str, Any]:
+    unknown = [k for k in fields if k not in _SWAP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown swap columns: {unknown}")
+    row = dict(fields)
+    row.setdefault("created_ts", time.time())
+    row.setdefault("status", "awaiting_funding")
+    swap_id = _new_id("swp")
+    cols = ", ".join(["id"] + list(row))
+    marks = ", ".join("?" for _ in range(len(row) + 1))
+    with db() as conn:
+        conn.execute(
+            f"INSERT INTO sw_swaps ({cols}) VALUES ({marks})",
+            (swap_id, *row.values()),
+        )
+        append_audit(conn, "swap", swap_id, "created", {"status": row["status"]})
+    return get_swap(swap_id)  # type: ignore[return-value]
+
+
+def get_swap(swap_id: str) -> Optional[Dict[str, Any]]:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM sw_swaps WHERE id=?", (swap_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_swaps(status: Optional[str] = None) -> List[Dict[str, Any]]:
+    with db() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM sw_swaps WHERE status=? ORDER BY created_ts DESC", (status,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM sw_swaps ORDER BY created_ts DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_swap(swap_id: str, fields: Dict[str, Any], event: str) -> None:
+    """Non-status field write (scan cursors, funding facts). Audited."""
+    if not fields:
+        return
+    unknown = [k for k in fields if k not in _SWAP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown swap columns: {unknown}")
+    fields = {**fields, "updated_ts": time.time()}
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with db() as conn:
+        conn.execute(f"UPDATE sw_swaps SET {cols} WHERE id=?", (*fields.values(), swap_id))
+        append_audit(conn, "swap", swap_id, event, fields)
+
+
+def swap_transition(
+    swap_id: str,
+    from_statuses: Tuple[str, ...],
+    to_status: str,
+    fields: Optional[Dict[str, Any]] = None,
+    event: str = "transition",
+) -> bool:
+    """Atomic compare-and-set on swap status across a SET of source states.
+
+    Accepting a tuple (not a single status) is deliberate: a swap that is
+    either 'locked' or already 'refund_uncertain' must still be drivable to
+    'refunded' by exactly one caller.
+    """
+    fields = dict(fields or {})
+    unknown = [k for k in fields if k not in _SWAP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown swap columns: {unknown}")
+    fields["updated_ts"] = time.time()
+    cols = ", ".join(["status=?"] + [f"{k}=?" for k in fields])
+    placeholders = ", ".join("?" for _ in from_statuses)
+    with db() as conn:
+        cur = conn.execute(
+            f"UPDATE sw_swaps SET {cols} WHERE id=? AND status IN ({placeholders})",
+            (to_status, *fields.values(), swap_id, *from_statuses),
+        )
+        won = cur.rowcount == 1
+        if won:
+            append_audit(
+                conn,
+                "swap",
+                swap_id,
+                event,
+                {"from": list(from_statuses), "to": to_status, **fields},
+            )
+    return won
+
+
+def swaps_needing_watch() -> List[Dict[str, Any]]:
+    """Swaps the reconciler must keep scanning: funded and not yet terminal."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM sw_swaps WHERE status IN ('locked','refund_uncertain')"
+            " ORDER BY created_ts ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
