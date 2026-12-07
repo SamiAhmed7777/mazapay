@@ -176,7 +176,14 @@ def build_htlc_redeem(secret_hash: bytes, claim_pubkey: bytes, refund_pubkey: by
 
 
 def p2sh_script_pubkey(redeem_script: bytes) -> bytes:
-    return b"\x76\xa9" + encode_push(hash160(redeem_script)) + b"\x88\xac"
+    """P2SH scriptPubKey: OP_HASH160 <hash160(redeem)> OP_EQUAL.
+
+    That is a9 <20-byte push> 87 — NOT the P2PKH shape (76 a9 … 88 ac), which
+    is what `p2pkh_script_pubkey_from_address` builds. Getting these confused
+    is silent in a self-consistent mock and fatal on a real chain: the funding
+    output would never match and the escrow would be undetectable.
+    """
+    return b"\xa9" + encode_push(hash160(redeem_script)) + b"\x87"
 
 
 def p2sh_address(redeem_script: bytes, version: int = P2SH_VERSION) -> str:

@@ -28,6 +28,7 @@ from mazapay.swapbase import (  # noqa: E402
     parse_script_pushes,
     refund_script_sig,
     serialize_raw_tx,
+    sha256,
     txid_of,
 )
 from mazapay.swapchain import MockSwapChain, SwapChainError  # noqa: E402
@@ -72,6 +73,30 @@ class TestPrimitives(unittest.TestCase):
         self.assertEqual(encode_script_num(0), b"\x00")
         self.assertEqual(encode_script_num(100), b"\x01\x64")
         self.assertEqual(encode_script_num(300), b"\x02\x2c\x01")
+
+    def test_p2sh_script_pubkey_shape_is_not_p2pkh(self):
+        """P2SH is a9 <20-byte push> 87 — never the P2PKH 76a9…88ac shape.
+
+        A self-consistent mock cannot catch this: both shapes round-trip
+        internally, but on a real chain the escrow output would never match
+        and the funding would be undetectable. Pinned against the independent
+        Java implementation (mobile wallet Htlc.java).
+        """
+        redeem = build_htlc_redeem(hashlib.sha256(b"x").digest(), bytes.fromhex(CP_PUBKEY),
+                                   bytes.fromhex("03" + "bb" * 32), 900_000)
+        spk = p2sh_script_pubkey(redeem)
+        self.assertEqual(spk[0], 0xA9)  # OP_HASH160
+        self.assertEqual(spk[1], 0x14)  # 20-byte push
+        self.assertEqual(spk[-1], 0x87)  # OP_EQUAL
+        self.assertEqual(len(spk), 23)
+        self.assertNotEqual(spk[:2], b"\x76\xa9")
+        # cross-implementation vector: identical bytes from the Java wallet
+        self.assertEqual(
+            p2sh_script_pubkey(build_htlc_redeem(
+                sha256(sha256(b"preimage")), bytes.fromhex("02" + "aa" * 32),
+                bytes.fromhex("03" + "bb" * 32), 900_000)).hex(),
+            "a914fcc13870bd14e4f218596def48a758c9ff7771a987",
+        )
 
     def test_redeem_script_rejects_bad_inputs(self):
         good = bytes.fromhex("03" + "bb" * 32)
