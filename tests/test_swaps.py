@@ -455,3 +455,226 @@ class TestHttpSurface(unittest.TestCase):
             self.assertEqual(self._call(method, path, body, token=None)[0], 503, path)
         # the payment bridge itself is unaffected
         self.assertEqual(self._call("GET", "/health", token=None)[0], 200)
+
+
+class TestRipemd160Pure(unittest.TestCase):
+    """The pure fallback must be correct even where hashlib has ripemd160.
+
+    On a host whose hashlib provides RIPEMD-160, `ripemd160()` never reaches
+    `_ripemd160_pure` - so the fallback ships untested. A deployment host
+    without it (OpenSSL 3.x default) would then run that fallback for real,
+    and hash160 feeds every P2SH address in the engine.
+    """
+
+    VECTORS = {
+        b"": "9c1185a5c5e9fc54612808977ee8f548b2258d31",
+        b"abc": "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc",
+        b"message digest": "5d0689ef49d2fae572b881b123a85ffa21595f36",
+    }
+
+    def setUp(self):
+        from mazapay import ripemd160 as mod
+
+        self.mod = mod
+        self._orig = mod._hashlib_has_ripemd160
+        mod._hashlib_has_ripemd160 = lambda: False  # force the fallback
+
+    def tearDown(self):
+        self.mod._hashlib_has_ripemd160 = self._orig
+
+    def test_spec_vectors_on_the_fallback(self):
+        for msg, want in self.VECTORS.items():
+            self.assertEqual(self.mod.ripemd160(msg).hex(), want, repr(msg))
+
+    def test_fallback_matches_hashlib_across_block_boundaries(self):
+        if not self._orig():
+            self.skipTest("hashlib has no ripemd160 here - the fallback IS the path")
+        import hashlib as _h
+
+        lengths = list(range(0, 200)) + [255, 256, 257, 511, 512, 513, 1000]
+        for n in lengths:
+            data = bytes((i * 7 + n) % 256 for i in range(n))
+            self.assertEqual(self.mod.ripemd160(data),
+                             _h.new("ripemd160", data).digest(), "length %d" % n)
+
+    def test_p2sh_address_identical_on_both_paths(self):
+        redeem = build_htlc_redeem(sha256(b"x"), bytes.fromhex(CP_PUBKEY),
+                                   bytes.fromhex("03" + "bb" * 32), 900_000)
+        fallback_addr = p2sh_address(redeem)          # forced fallback
+        self.mod._hashlib_has_ripemd160 = self._orig  # back to the fast path
+        self.assertEqual(fallback_addr, p2sh_address(redeem))
+
+
+class FakeRpc:
+    """MazadRPC stand-in: scripted answers per method, records every call."""
+
+    def __init__(self, answers=None, errors=None):
+        self.answers = answers or {}
+        self.errors = errors or {}
+        self.calls = []
+
+    def rpc(self, method, *params):
+        self.calls.append((method, params))
+        if method in self.errors:
+            raise self.errors[method]
+        value = self.answers.get(method)
+        return value(*params) if callable(value) else value
+
+
+class TestRpcSwapChain(unittest.TestCase):
+    """The daemon adapter, against a scripted RPC (no daemon, no network).
+
+    MockSwapChain proves the ENGINE; this proves the adapter that talks to a
+    real maza wallet - the block sweep, the escrow liveness read, and the
+    fail-closed paths (unowned refund address, rejected import, malformed
+    broadcast txid).
+    """
+
+    def setUp(self):
+        from mazapay.mazad import ChainError
+        from mazapay.swapchain import RpcSwapChain
+
+        self.ChainError = ChainError
+        self.chain = RpcSwapChain(FakeRpc())
+
+    def _with(self, answers=None, errors=None):
+        rpc = FakeRpc(answers, errors)
+        from mazapay.swapchain import RpcSwapChain
+
+        return RpcSwapChain(rpc), rpc
+
+    def test_height_and_chain_error_wrapping(self):
+        chain, _ = self._with({"getblockcount": 812345})
+        self.assertEqual(chain.height(), 812345)
+        chain, _ = self._with(errors={"getblockcount": self.ChainError("rpc down")})
+        with self.assertRaises(SwapChainError):
+            chain.height()
+
+    def test_find_spend_locates_the_spending_tx(self):
+        spend_txid = "ab" * 32
+        escrow = ("cd" * 32, 1)
+
+        def getblock(bhash, verbosity=None):
+            height = int(bhash.split("hash", 1)[1])
+            txs = []
+            if height == 98:
+                txs.append({
+                    "txid": spend_txid,
+                    "vin": [{"txid": escrow[0], "vout": escrow[1],
+                             "scriptSig": {"hex": "51" + "aa" * 10}}],
+                })
+            return {"tx": txs}
+
+        chain, rpc = self._with({
+            "getblockcount": 100,
+            "getblockhash": lambda h: "hash%d" % int(h),
+            "getblock": getblock,
+        })
+        res = chain.find_spend(escrow[0], escrow[1], 95, 100)
+        self.assertTrue(res["found"])
+        self.assertEqual(res["txid"], spend_txid)
+        self.assertEqual(res["height"], 98)
+        self.assertEqual(res["script_sig"], "51" + "aa" * 10)
+        self.assertEqual(res["confirmations"], 3)
+
+    def test_scan_window_is_capped_per_tick(self):
+        from mazapay import config
+
+        original = config.SWAP_SCAN_BLOCKS_PER_TICK
+        config.SWAP_SCAN_BLOCKS_PER_TICK = 8
+        try:
+            chain, rpc = self._with({
+                "getblockcount": 10_000,
+                "getblockhash": lambda h: "hash%d" % int(h),
+                "getblock": lambda bhash, verbosity=None: {"tx": []},
+            })
+            res = chain.find_spend("cd" * 32, 0, 0, 10_000)
+        finally:
+            config.SWAP_SCAN_BLOCKS_PER_TICK = original
+        self.assertFalse(res["found"])
+        self.assertEqual(res["scanned_to"], 7)
+        heights = [p[0] for m, p in rpc.calls if m == "getblockhash"]
+        self.assertEqual(heights, list(range(0, 8)))
+
+    def test_verbosity1_string_txs_are_skipped(self):
+        chain, _ = self._with({
+            "getblockcount": 50,
+            "getblockhash": lambda h: "hash%d" % int(h),
+            "getblock": lambda bhash, verbosity=None: {"tx": ["aa" * 32]},
+        })
+        res = chain.find_spend("cd" * 32, 0, 40, 50)
+        self.assertFalse(res["found"])
+        self.assertEqual(res["scanned_to"], 50)
+
+    def test_block_without_tx_list_is_an_error(self):
+        chain, _ = self._with({
+            "getblockcount": 50,
+            "getblockhash": lambda h: "hash%d" % int(h),
+            "getblock": lambda bhash, verbosity=None: {"height": 1},
+        })
+        with self.assertRaises(SwapChainError):
+            chain.find_spend("cd" * 32, 0, 40, 50)
+
+    def test_escrow_outpoint_spent_and_live(self):
+        chain, _ = self._with({"gettxout": None})
+        self.assertIsNone(chain.escrow_outpoint("cd" * 32, 0))
+        chain, _ = self._with({"gettxout": {
+            "value": 1.5,
+            "confirmations": 6,
+            "scriptPubKey": {"hex": "a914" + "11" * 20 + "87"},
+        }})
+        out = chain.escrow_outpoint("cd" * 32, 0)
+        self.assertEqual(out["satoshis"], 150_000_000)
+        self.assertEqual(out["confirmations"], 6)
+        self.assertEqual(out["script_pubkey"], "a914" + "11" * 20 + "87")
+
+    def test_refund_address_must_be_wallet_owned_with_pubkey(self):
+        good = {"getnewaddress": "MrefundAddr",
+                "getaddressinfo": {"pubkey": "02" + "aa" * 32, "ismine": True}}
+        chain, _ = self._with(good)
+        self.assertEqual(chain.new_refund_address(), ("MrefundAddr", "02" + "aa" * 32))
+
+        chain, _ = self._with({"getnewaddress": "MrefundAddr",
+                               "getaddressinfo": {"ismine": True}})
+        with self.assertRaises(SwapChainError):
+            chain.new_refund_address()
+
+        chain, _ = self._with({"getnewaddress": "MrefundAddr",
+                               "getaddressinfo": {"pubkey": "02" + "aa" * 32,
+                                                  "ismine": False}})
+        with self.assertRaises(SwapChainError):
+            chain.new_refund_address()
+
+    def test_import_rejection_is_surfaced(self):
+        chain, _ = self._with({"importmulti": [{"success": False,
+                                                "error": {"message": "rejected"}}]})
+        with self.assertRaises(SwapChainError):
+            chain.ensure_escrow_imported("Mescrow", "63a8")
+
+        chain, _ = self._with({"importmulti": [{"success": True}]})
+        self.assertIsNone(chain.ensure_escrow_imported("Mescrow", "63a8"))
+
+    def test_sign_raw_rejects_complete_without_hex(self):
+        chain, _ = self._with({"signrawtransactionwithwallet":
+                               {"hex": "", "complete": True}})
+        with self.assertRaises(SwapChainError):
+            chain.sign_raw("0100", [])
+        chain, _ = self._with({"signrawtransactionwithwallet":
+                               {"hex": "0100ff", "complete": True}})
+        self.assertEqual(chain.sign_raw("0100", []),
+                         {"hex": "0100ff", "complete": True, "errors": []})
+
+    def test_broadcast_rejects_malformed_txid(self):
+        chain, _ = self._with({"sendrawtransaction": "not-a-txid"})
+        with self.assertRaises(SwapChainError):
+            chain.broadcast("0100")
+        txid = "ab" * 32
+        chain, _ = self._with({"sendrawtransaction": txid})
+        self.assertEqual(chain.broadcast("0100"), txid)
+
+    def test_confirmations_of_unknown_tx_is_zero(self):
+        chain, _ = self._with({"gettransaction": {"confirmations": 12}})
+        self.assertEqual(chain.confirmations("ab" * 32), 12)
+        chain, _ = self._with(errors={"gettransaction": self.ChainError("no such tx")})
+        self.assertEqual(chain.confirmations("ab" * 32), 0)
+
