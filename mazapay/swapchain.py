@@ -172,6 +172,41 @@ class RpcSwapChain:
         header = self._call("getblockheader", bhash) or {}
         return int(header.get("height", self.height()))
 
+    def find_funding(self, address: str, since_height: int = 0) -> Optional[Dict[str, Any]]:
+        """Locate an output paying `address`, or None.
+
+        Used to recover a funding attempt whose response was lost. The escrow
+        script is imported watch-only before the send, so the wallet can see
+        the output. Only unspent outputs are visible to listunspent; an escrow
+        that has already been claimed or refunded is instead handled by the
+        spend scanner.
+        """
+        unspent = self._call("listunspent", 0, 9999999, [address]) or []
+        if not isinstance(unspent, list) or not unspent:
+            return None
+        tip = self.height()
+        best: Optional[Dict[str, Any]] = None
+        for entry in unspent:
+            if not isinstance(entry, dict):
+                continue
+            txid = entry.get("txid")
+            vout = entry.get("vout")
+            if not txid or vout is None:
+                continue
+            confs = int(entry.get("confirmations", 0))
+            height = max(0, tip - confs + 1) if confs > 0 else tip
+            if height < int(since_height):
+                continue
+            found = {
+                "txid": str(txid),
+                "vout": int(vout),
+                "satoshis": _sats(entry.get("amount", 0)),
+                "height": height,
+            }
+            if best is None or found["height"] < best["height"]:
+                best = found
+        return best
+
     # -- escrow liveness -----------------------------------------------------
     def escrow_outpoint(self, txid: str, vout: int) -> Optional[Dict[str, Any]]:
         """None when the outpoint is spent (or unknown); else value + confs."""
@@ -329,6 +364,26 @@ class MockSwapChain:
             "spent_by": None,
         }
         return {"txid": txid, "vout": 0, "satoshis": int(satoshis), "height": self._height}
+
+    def find_funding(self, address: str, since_height: int = 0) -> Optional[Dict[str, Any]]:
+        """Mock equivalent: earliest output paying the imported escrow script."""
+        redeem_hex = self.imported.get(address)
+        if not redeem_hex:
+            return None
+        want = p2sh_script_pubkey(bytes.fromhex(redeem_hex)).hex()
+        best: Optional[Dict[str, Any]] = None
+        for (txid, vout), utxo in self._utxos.items():
+            if utxo["script_pubkey"] != want or int(utxo["height"]) < int(since_height):
+                continue
+            found = {
+                "txid": txid,
+                "vout": int(vout),
+                "satoshis": int(utxo["satoshis"]),
+                "height": int(utxo["height"]),
+            }
+            if best is None or found["height"] < best["height"]:
+                best = found
+        return best
 
     # -- escrow liveness -----------------------------------------------------
     def escrow_outpoint(self, txid: str, vout: int) -> Optional[Dict[str, Any]]:

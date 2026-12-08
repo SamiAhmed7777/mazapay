@@ -54,6 +54,14 @@ COIN = Decimal(100_000_000)
 # swap id. Never persisted before funding (property 1 above).
 _PENDING_SECRETS: Dict[str, bytes] = {}
 
+# A worker that is mid-flight (sending funds, or signing/broadcasting a
+# refund) holds the row in one of these states so no second worker repeats the
+# side effect. The reservation is a compare-and-set taken BEFORE the external
+# call, and its result is always honoured. A row left in one of them past this
+# age is assumed to belong to a dead worker and is taken back by the reconciler.
+IN_FLIGHT_STATUSES = ("funding_reserved", "refund_signing")
+IN_FLIGHT_TIMEOUT_S = 900
+
 
 class SwapError(Exception):
     """Client-correctable failure (400/409 at the API edge)."""
@@ -191,28 +199,12 @@ def create_swap(
 # ---------------------------------------------------------------------------
 
 
-def fund_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
-    """Import the escrow script into the wallet, then fund it.
+def _lock_from_funding(swap_id: str, row: Dict[str, Any], funded: Dict[str, Any]) -> bool:
+    """Move a reserved swap to 'locked' once its escrow is known to exist.
 
-    Import comes first and its failure aborts the funding: an escrow the
-    wallet cannot later sign a refund from is money with no way home.
+    The preimage is persisted here and only here: at this point the escrow is
+    on chain, so property 1 still holds.
     """
-    chain = chain or get_swap_chain()
-    row = store.get_swap(swap_id)
-    if row is None:
-        raise SwapError("swap not found", 404)
-    if row["status"] != "awaiting_funding":
-        raise SwapError(f"swap is {row['status']}, not awaiting_funding", 409)
-
-    try:
-        chain.ensure_escrow_imported(row["address"], row["redeem_hex"])
-        funded = chain.fund_escrow(
-            row["address"], row["redeem_hex"], int(row["satoshis"]), comment=f"swap {swap_id}"
-        )
-    except SwapChainError as exc:
-        raise SwapError(f"funding failed: {exc}", 502) from exc
-
-    # Persist the secret only now that the escrow exists on chain.
     preimage = _PENDING_SECRETS.pop(swap_id, None)
     fields: Dict[str, Any] = {
         "funding_txid": funded["txid"],
@@ -223,12 +215,57 @@ def fund_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
     }
     if preimage is not None:
         fields["secret"] = preimage.hex()
-    won = store.swap_transition(
-        swap_id, ("awaiting_funding",), "locked", fields=fields, event="funded"
+    return store.swap_transition(
+        swap_id, ("funding_reserved",), "locked", fields=fields, event="funded"
     )
-    if not won:
-        # Another caller funded it first; ours may be a duplicate send.
-        raise SwapError("swap was funded concurrently", 409)
+
+
+def fund_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
+    """Reserve the swap, import the escrow script, then fund it.
+
+    The reservation is a compare-and-set taken BEFORE any external side effect.
+    Funding sends money: two callers that both passed a status check would both
+    send, and the loser's send cannot be undone. Import still precedes the
+    send, because an escrow the wallet cannot later sign a refund from is money
+    with no way home.
+    """
+    chain = chain or get_swap_chain()
+    row = store.get_swap(swap_id)
+    if row is None:
+        raise SwapError("swap not found", 404)
+    if row["status"] != "awaiting_funding":
+        raise SwapError(f"swap is {row['status']}, not awaiting_funding", 409)
+
+    if not store.swap_transition(
+        swap_id, ("awaiting_funding",), "funding_reserved", event="funding_reserved"
+    ):
+        raise SwapError("swap is already being funded", 409)
+
+    try:
+        chain.ensure_escrow_imported(row["address"], row["redeem_hex"])
+        funded = chain.fund_escrow(
+            row["address"], row["redeem_hex"], int(row["satoshis"]), comment=f"swap {swap_id}"
+        )
+    except SwapChainError as exc:
+        # The send may or may not have landed. Look before releasing the
+        # reservation: a duplicate funding is worse than a stuck row.
+        try:
+            seen = chain.find_funding(row["address"], 0)
+        except SwapChainError:
+            seen = None
+        if seen is not None:
+            _lock_from_funding(swap_id, row, seen)
+        else:
+            store.swap_transition(
+                swap_id, ("funding_reserved",), "awaiting_funding", event="funding_released"
+            )
+        raise SwapError(f"funding failed: {exc}", 502) from exc
+
+    if not _lock_from_funding(swap_id, row, funded):
+        # We hold the reservation, so this means something else moved the row
+        # while we were sending. The funding transaction exists; the reconciler
+        # decides what it means rather than this call guessing.
+        raise SwapError("swap changed state while funding; reconcile it", 409)
     return public_view(store.get_swap(swap_id) or {})
 
 
@@ -251,7 +288,39 @@ def reconcile_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
         # unfunded; nothing to reconcile.
         return public_view(row)
 
-    if status not in ("locked", "refund_uncertain"):
+    if status == "funding_reserved":
+        # A funder took the reservation but never recorded the outcome (crash,
+        # or a lost sendtoaddress response). Look on chain before deciding:
+        # adopting a real escrow is safe, releasing an unfunded one is safe,
+        # and guessing either way risks a duplicate send.
+        try:
+            seen = chain.find_funding(row["address"], 0)
+        except SwapChainError:
+            return public_view(row)
+        if seen is not None:
+            _lock_from_funding(swap_id, row, seen)
+        else:
+            store.swap_transition(
+                swap_id,
+                ("funding_reserved",),
+                "awaiting_funding",
+                event="funding_reservation_released",
+            )
+        return public_view(store.get_swap(swap_id) or {})
+
+    if status == "refund_signing":
+        # Another worker is signing or broadcasting the refund. The read-only
+        # scan below is still safe; only signing is exclusive. Take the row
+        # back only once the holder is clearly dead.
+        age = time.time() - float(row.get("updated_ts") or row["created_ts"])
+        if age >= IN_FLIGHT_TIMEOUT_S:
+            if store.swap_transition(
+                swap_id, ("refund_signing",), "refund_uncertain", event="refund_signing_stalled"
+            ):
+                row = store.get_swap(swap_id) or row
+                status = "refund_uncertain"
+
+    if status not in ("locked", "refund_uncertain", "refund_signing"):
         return public_view(row)
 
     txid = row["funding_txid"]
@@ -271,7 +340,9 @@ def reconcile_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
         except SwapChainError:
             return public_view(row)
         if tip >= int(row["locktime"]):
-            return _refund(row, chain)
+            refunded = _refund(row, chain)
+            # None means another worker owns this refund; report current state.
+            return refunded if refunded is not None else public_view(store.get_swap(swap_id) or {})
         return public_view(row)
 
     # Spent — find the spending transaction and classify it.
@@ -304,7 +375,7 @@ def reconcile_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
         if spends_refund or (row.get("refund_txid") and found.get("txid") == row["refund_txid"]):
             store.swap_transition(
                 swap_id,
-                ("locked", "refund_uncertain"),
+                ("locked", "refund_uncertain", "refund_signing"),
                 "refunded",
                 fields={
                     "refunded_ts": time.time(),
@@ -325,7 +396,11 @@ def reconcile_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
     if not row.get("secret"):
         fields["secret"] = secret.hex()
     store.swap_transition(
-        swap_id, ("locked", "refund_uncertain"), "claimed", fields=fields, event="claimed"
+        swap_id,
+        ("locked", "refund_uncertain", "refund_signing"),
+        "claimed",
+        fields=fields,
+        event="claimed",
     )
     return public_view(store.get_swap(swap_id) or {})
 
@@ -340,7 +415,7 @@ def reconcile_all(chain: Any = None) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _refund(row: Dict[str, Any], chain: Any) -> Dict[str, Any]:
+def _refund(row: Dict[str, Any], chain: Any) -> Optional[Dict[str, Any]]:
     """Build, record, sign and broadcast the refund spend.
 
     The intent (unsigned hex + prevtx context) is persisted BEFORE signing so
@@ -376,20 +451,30 @@ def _refund(row: Dict[str, Any], chain: Any) -> Dict[str, Any]:
         ],
         "created_ts": time.time(),
     }
-    store.swap_transition(
+    # Reserve before signing. Signing and broadcasting are external side
+    # effects, so exactly one caller may perform them; the compare-and-set is
+    # what makes that true, and its result must be honoured. A caller that
+    # loses the reservation does nothing at all -- no sign, no broadcast.
+    if not store.swap_transition(
         swap_id,
-        ("locked",),
-        "refund_uncertain",
+        ("locked", "refund_uncertain"),
+        "refund_signing",
         fields={"refund_intent_json": json.dumps(intent, sort_keys=True)},
         event="refund_intent_recorded",
-    )
+    ):
+        return None
 
     try:
         signed = chain.sign_raw(raw.hex(), intent["prevtxs"])
     except SwapChainError as exc:
-        store.update_swap(swap_id, {}, "refund_sign_failed")
+        store.swap_transition(
+            swap_id, ("refund_signing",), "refund_uncertain", event="refund_sign_failed"
+        )
         raise SwapError(f"refund signing failed: {exc}", 502) from exc
     if not signed.get("complete"):
+        store.swap_transition(
+            swap_id, ("refund_signing",), "refund_uncertain", event="refund_sign_incomplete"
+        )
         raise SwapError(
             f"wallet could not complete the refund signature: {signed.get('errors')}", 502
         )
@@ -403,13 +488,16 @@ def _refund(row: Dict[str, Any], chain: Any) -> Dict[str, Any]:
         refund_txid = chain.broadcast(signed["hex"])
     except SwapChainError as exc:
         # Broadcast may or may not have landed; 'refund_uncertain' is exactly
-        # the state that survives that ambiguity.
-        store.update_swap(swap_id, {}, "refund_broadcast_failed")
+        # the state that survives that ambiguity, and the reservation is
+        # released so a later tick can retry.
+        store.swap_transition(
+            swap_id, ("refund_signing",), "refund_uncertain", event="refund_broadcast_failed"
+        )
         raise SwapError(f"refund broadcast failed: {exc}", 502) from exc
 
     store.swap_transition(
         swap_id,
-        ("refund_uncertain",),
+        ("refund_signing",),
         "refunded",
         fields={"refund_txid": refund_txid, "refunded_ts": time.time()},
         event="refunded",

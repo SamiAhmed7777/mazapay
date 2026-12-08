@@ -825,7 +825,8 @@ def swaps_needing_watch() -> List[Dict[str, Any]]:
     """Swaps the reconciler must keep scanning: funded and not yet terminal."""
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM sw_swaps WHERE status IN ('locked','refund_uncertain')"
+            "SELECT * FROM sw_swaps WHERE status IN"
+            " ('locked','refund_uncertain','refund_signing','funding_reserved')"
             " ORDER BY created_ts ASC"
         ).fetchall()
     return [dict(r) for r in rows]
