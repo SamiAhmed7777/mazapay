@@ -7,12 +7,13 @@ genuine scriptSigs rather than hand-fed answers.
 import hashlib
 import os
 import struct
+import time
 import unittest
 from unittest import mock
 
 os.environ.setdefault("MAZAPAY_DB", "/tmp/mazapay-swaps-test.sqlite3")
 
-from mazapay import store, swaps  # noqa: E402
+from mazapay import config, store, swaps  # noqa: E402
 from mazapay.swapbase import (  # noqa: E402
     OP_0,
     OP_1,
@@ -1139,3 +1140,86 @@ class TestConcurrencyAndRecovery(unittest.TestCase):
         self.assertEqual(len(chain.broadcasts), 1)
 
 
+
+
+class TestUnfundedExpiry(unittest.TestCase):
+    """A never-funded swap must not hold its preimage forever.
+
+    The escrow output does not exist for such a swap, so the preimage is pure
+    exposure with no counterparty risk to offset it. Expiry destroys it.
+    """
+
+    def setUp(self):
+        init = getattr(store, "init_db", None)
+        if callable(init):
+            try:
+                init()
+            except TypeError:
+                pass
+
+    def _new_swap(self, chain=None, amount="1.5"):
+        chain = chain or MockSwapChain()
+        view = swaps.create_swap("offer", "BTC", CP_PUBKEY, amount, chain=chain)
+        return view["id"], store.get_swap(view["id"]), chain
+
+    def _backdate(self, swap_id, seconds):
+        import sqlite3
+        conn = sqlite3.connect(os.environ["MAZAPAY_DB"])
+        conn.execute(
+            "UPDATE sw_swaps SET created_ts = created_ts - ? WHERE id=?", (seconds, swap_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def test_never_funded_swap_is_expired_and_its_preimage_destroyed(self):
+        sid, _row, _chain = self._new_swap()
+        self.assertIsNotNone(store.swap_secret_peek(sid), "the offer preimage is held at creation")
+
+        view = swaps.expire_unfunded(sid)
+
+        self.assertEqual(view["status"], "expired_unfunded")
+        self.assertIsNone(
+            store.swap_secret_peek(sid),
+            "an unfunded swap protects nothing - its preimage must be destroyed",
+        )
+        row = store.get_swap(sid)
+        self.assertIsNone(row["secret"], "the preimage must never reach the public record")
+
+    def test_stale_sweep_respects_the_ttl(self):
+        fresh, _r1, _c1 = self._new_swap()
+        stale, _r2, _c2 = self._new_swap()
+        self._backdate(stale, int(config.SWAP_UNFUNDED_TTL_S) + 60)
+
+        swept = {v["id"] for v in swaps.expire_stale_unfunded()}
+
+        self.assertIn(stale, swept)
+        self.assertNotIn(fresh, swept, "a swap inside the TTL must not be expired")
+        self.assertEqual(store.get_swap(fresh)["status"], "awaiting_funding")
+        self.assertIsNotNone(store.swap_secret_peek(fresh))
+        self.assertIsNone(store.swap_secret_peek(stale))
+
+    def test_a_funded_swap_is_never_expired(self):
+        sid, row, chain = self._new_swap()
+        swaps.fund_swap(sid, chain=chain)
+        self.assertEqual(store.get_swap(sid)["status"], "locked")
+
+        view = swaps.expire_unfunded(sid)
+        expired = swaps.expire_stale_unfunded(now=time.time() + 10 ** 7)
+
+        self.assertEqual(view["status"], "locked")
+        self.assertNotIn(sid, {v["id"] for v in expired})
+        self.assertEqual(store.get_swap(sid)["status"], "locked")
+
+    def test_an_in_flight_reservation_is_never_expired(self):
+        """A swap a funder has already reserved must survive the sweep."""
+        sid, _row, _chain = self._new_swap()
+        self._backdate(sid, int(config.SWAP_UNFUNDED_TTL_S) + 60)
+        self.assertTrue(
+            store.swap_transition(sid, ("awaiting_funding",), "funding_reserved"),
+            "the reservation must be taken",
+        )
+
+        sweeps = {v["id"] for v in swaps.expire_stale_unfunded()}
+        self.assertNotIn(sid, sweeps, "a reserved funding must not be expired out from under it")
+        self.assertEqual(store.get_swap(sid)["status"], "funding_reserved")
+        self.assertIsNotNone(store.swap_secret_peek(sid), "the funder still needs the preimage")

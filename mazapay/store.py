@@ -106,6 +106,10 @@ CREATE INDEX IF NOT EXISTS idx_sw_swaps_status ON sw_swaps(status);
 -- still true of every surface that exists. Holding it here rather than in
 -- process memory is what lets a restart between create and fund still lock the
 -- swap WITH its preimage instead of stranding the escrow.
+-- Retention: a hold row exists ONLY while its swap is awaiting funding.
+-- It is deleted the moment the funding CAS is won (swaps._lock_from_funding)
+-- or the swap is expired unfunded (swaps.expire_unfunded). No API view reads
+-- this table, so no preimage ever reaches a client through it.
 CREATE TABLE IF NOT EXISTS sw_swap_secrets (
     swap_id TEXT PRIMARY KEY,
     secret TEXT NOT NULL,             -- preimage (hex)

@@ -414,7 +414,49 @@ def reconcile_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:
 
 def reconcile_all(chain: Any = None) -> List[Dict[str, Any]]:
     chain = chain or get_swap_chain()
+    expire_stale_unfunded()
     return [reconcile_swap(row["id"], chain=chain) for row in store.swaps_needing_watch()]
+
+
+# ---------------------------------------------------------------------------
+# expiry of never-funded swaps
+# ---------------------------------------------------------------------------
+
+
+def expire_unfunded(swap_id: str) -> Dict[str, Any]:
+    """Abandon a swap that was created but never funded, and destroy its preimage.
+
+    A never-funded swap protects nothing: the escrow output does not exist, so
+    the held preimage is pure exposure with no counterparty risk to offset it.
+    The transition is a compare-and-set from awaiting_funding only, so a swap
+    that is concurrently being funded is never expired out from under it, and
+    the preimage is released only by the CAS winner -- the same rule the
+    funding path uses, for the same reason.
+    """
+    row = store.get_swap(swap_id)
+    if row is None:
+        raise SwapError("swap not found", 404)
+    if row["status"] != "awaiting_funding":
+        return public_view(row)
+    if store.swap_transition(
+        swap_id, ("awaiting_funding",), "expired_unfunded", event="expired_unfunded"
+    ):
+        store.swap_secret_delete(swap_id)
+    final = store.get_swap(swap_id)
+    assert final is not None  # the row existed a moment ago; nothing deletes swaps
+    return public_view(final)
+
+
+def expire_stale_unfunded(now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Expire every never-funded swap older than the configured TTL."""
+    now = time.time() if now is None else float(now)
+    ttl = int(config.SWAP_UNFUNDED_TTL_S)
+    out: List[Dict[str, Any]] = []
+    for row in store.list_swaps("awaiting_funding"):
+        if now - float(row.get("created_ts") or 0.0) < ttl:
+            continue
+        out.append(expire_unfunded(row["id"]))
+    return out
 
 
 # ---------------------------------------------------------------------------

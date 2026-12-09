@@ -68,6 +68,10 @@ SWAP_SCAN_BLOCKS_PER_TICK = _int("MAZAPAY_SWAP_SCAN_BLOCKS_PER_TICK", 64)
 SWAP_FUNDING_CONFIRMATIONS = _int("MAZAPAY_SWAP_FUNDING_CONFIRMATIONS", 1)
 # Chains the engine will quote against. MAZA is always the local leg.
 SWAP_TARGET_CHAINS = ("BTC", "LTC", "DOGE")
+# A swap that is created and never funded protects nothing: the escrow does
+# not exist, so the held preimage is pure exposure. After this many seconds
+# in awaiting_funding the swap is expired and the preimage is destroyed.
+SWAP_UNFUNDED_TTL_S = _int("MAZAPAY_SWAP_UNFUNDED_TTL_S", 86400)
 # Empty MAZAPAY_MAZAD_RPC => MockChain (prototype/demo mode). Real mode points at
 # the canonical maza wallet RPC (MazaCoin/maza v0.16.3, Bitcoin Core fork) —
 # use the rpcport from the wallet's maza.conf.
