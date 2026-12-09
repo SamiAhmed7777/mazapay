@@ -7,6 +7,7 @@ genuine scriptSigs rather than hand-fed answers.
 import hashlib
 import os
 import unittest
+from unittest import mock
 
 os.environ.setdefault("MAZAPAY_DB", "/tmp/mazapay-swaps-test.sqlite3")
 
@@ -582,6 +583,92 @@ class TestRpcSwapChain(unittest.TestCase):
         chain, _ = self._with(errors={"getblockcount": self.ChainError("rpc down")})
         with self.assertRaises(SwapChainError):
             chain.height()
+
+    def test_find_funding_recovers_a_lost_funding_response(self):
+        """Recovery path: the send succeeded but the response was lost.
+
+        This is production code with no coverage before now - it is what
+        rescues a swap whose funding response never arrived.
+        """
+        addr = "525scWhzWCxfzpQyLuhhyfJJWQTULbGXh3"
+        chain, rpc = self._with({
+            "getblockcount": 500,
+            "listunspent": [
+                {"txid": "bb" * 32, "vout": 2, "amount": 1.5, "confirmations": 10},
+                {"txid": "aa" * 32, "vout": 0, "amount": 1.5, "confirmations": 40},
+                {"txid": "cc" * 32, "vout": 1, "amount": 0.5, "confirmations": 0},
+            ],
+        })
+        found = chain.find_funding(addr)
+        self.assertIsNotNone(found)
+        assert found is not None
+        # Earliest confirmed height wins: 500 - 40 + 1.
+        self.assertEqual(found["txid"], "aa" * 32)
+        self.assertEqual(found["vout"], 0)
+        self.assertEqual(found["height"], 461)
+        self.assertEqual(found["satoshis"], 150000000)
+        # listunspent is scoped to the escrow address.
+        self.assertIn(("listunspent", (0, 9999999, [addr])), rpc.calls)
+
+    def test_find_funding_skips_outputs_older_than_since_height(self):
+        chain, _ = self._with({
+            "getblockcount": 500,
+            "listunspent": [{"txid": "aa" * 32, "vout": 0, "amount": 1.0, "confirmations": 40}],
+        })
+        self.assertIsNone(chain.find_funding("addr", since_height=462))
+        self.assertIsNotNone(chain.find_funding("addr", since_height=461))
+
+    def test_find_funding_treats_unconfirmed_as_tip_and_ignores_junk(self):
+        chain, _ = self._with({
+            "getblockcount": 500,
+            "listunspent": [
+                "not-a-dict",
+                {"vout": 0},                       # no txid
+                {"txid": "dd" * 32},               # no vout
+                {"txid": "ee" * 32, "vout": 3, "amount": 0.25, "confirmations": 0},
+            ],
+        })
+        found = chain.find_funding("addr")
+        assert found is not None
+        self.assertEqual(found["txid"], "ee" * 32)
+        self.assertEqual(found["height"], 500, "an unconfirmed output scans from the tip")
+
+    def test_find_funding_returns_none_when_nothing_is_unspent(self):
+        for answer in ([], None, "unexpected"):
+            chain, _ = self._with({"getblockcount": 10, "listunspent": answer})
+            self.assertIsNone(chain.find_funding("addr"), f"answer={answer!r}")
+
+    def test_find_spend_returns_an_empty_result_for_an_inverted_window(self):
+        chain, rpc = self._with({"getblockcount": 100})
+        res = chain.find_spend("aa" * 32, 0, 200, 150)
+        self.assertFalse(res["found"])
+        self.assertEqual(res["scanned_to"], 200)
+        self.assertEqual([c for c in rpc.calls if c[0] == "getblock"], [],
+                         "an inverted window must not sweep any block")
+
+    def test_factory_selects_the_adapter_and_resets_the_mock(self):
+        from mazapay import mazad, swapchain
+
+        swapchain.reset_mock_swap_chain()
+        self.assertIsNone(swapchain._MOCK_SWAP)
+
+        with mock.patch.object(mazad, "get_chain", return_value=(object(), "mock")), \
+             mock.patch.object(mazad, "is_mock", return_value=True):
+            first = swapchain.get_swap_chain()
+            second = swapchain.get_swap_chain()
+        self.assertIsInstance(first, swapchain.MockSwapChain)
+        self.assertIs(first, second, "the mock adapter is process-wide, not per call")
+
+        swapchain.reset_mock_swap_chain()
+        self.assertIsNone(swapchain._MOCK_SWAP)
+
+        with mock.patch.object(mazad, "get_chain", return_value=(object(), "rpc")), \
+             mock.patch.object(mazad, "is_mock", return_value=False):
+            real = swapchain.get_swap_chain()
+        self.assertIsInstance(real, swapchain.RpcSwapChain)
+        self.assertNotIsInstance(real, swapchain.MockSwapChain)
+
+        swapchain.reset_mock_swap_chain()
 
     def test_find_spend_locates_the_spending_tx(self):
         spend_txid = "ab" * 32
