@@ -453,6 +453,11 @@ def expire_stale_unfunded(now: Optional[float] = None) -> List[Dict[str, Any]]:
     ttl = int(config.SWAP_UNFUNDED_TTL_S)
     out: List[Dict[str, Any]] = []
     for row in store.list_swaps("awaiting_funding"):
+        # Boundary: a swap whose age is exactly the TTL IS expired (age >= ttl).
+        # No grace margin is needed: expiry only ever races a funder that has
+        # not reserved yet, and that funder loses the reservation compare-and-set
+        # cleanly without having sent anything. A swap already in
+        # funding_reserved is not in this list and is never swept.
         if now - float(row.get("created_ts") or 0.0) < ttl:
             continue
         out.append(expire_unfunded(row["id"]))
