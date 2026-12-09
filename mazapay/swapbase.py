@@ -199,15 +199,25 @@ def p2pkh_script_pubkey_from_address(address: str) -> bytes:
 
 # -- spending scriptSigs -----------------------------------------------------------
 def claim_script_sig(secret: bytes, der_sig: bytes, redeem_script: bytes) -> bytes:
-    """scriptSig for the claim branch: OP_1 <sig> <secret> <redeemScript>."""
+    """scriptSig for the claim branch: <sig> <secret> OP_1 <redeemScript>.
+
+    The selector must be pushed LAST, immediately before the redeem script: a
+    P2SH spend pops the redeem script off the stack first, so the opcode
+    underneath it is what OP_IF tests. Pushing the selector first makes OP_IF
+    test the signature, take the claim branch with the signature as the
+    preimage, and fail OP_EQUALVERIFY.
+    """
     if len(secret) != 32:
         raise ValueError("secret must be the 32-byte SHA-256 preimage")
-    return bytes([OP_1]) + encode_push(der_sig) + encode_push(secret) + encode_push(redeem_script)
+    return encode_push(der_sig) + encode_push(secret) + bytes([OP_1]) + encode_push(redeem_script)
 
 
 def refund_script_sig(der_sig: bytes, redeem_script: bytes) -> bytes:
-    """scriptSig for the refund branch: OP_0 <sig> <redeemScript>."""
-    return bytes([OP_0]) + encode_push(der_sig) + encode_push(redeem_script)
+    """scriptSig for the refund branch: <sig> OP_0 <redeemScript>.
+
+    See claim_script_sig: the selector goes immediately before the redeem push.
+    """
+    return encode_push(der_sig) + bytes([OP_0]) + encode_push(redeem_script)
 
 
 # -- scriptSig parsing ----------------------------------------------------------------
@@ -271,7 +281,7 @@ def parse_script_pushes(script: bytes) -> List[bytes]:
 def is_refund_spend(script_sig: bytes, redeem_script: bytes) -> bool:
     """True when `script_sig` spends OUR redeem script's refund branch.
 
-    Shape: [OP_0][sig][redeemScript] with the redeem script byte-identical to
+    Shape: [sig][OP_0][redeemScript] with the redeem script byte-identical to
     ours. A confirmed spend matching this shape passed consensus, which means
     it carried a valid signature for the refund key — and only this wallet
     holds that key. That is what makes it safe to conclude "our refund landed"
@@ -283,7 +293,7 @@ def is_refund_spend(script_sig: bytes, redeem_script: bytes) -> bool:
         return False
     if len(pushes) != 3:
         return False
-    selector, sig, redeem = pushes
+    sig, selector, redeem = pushes
     if selector != bytes([OP_0]) or not sig:
         return False
     return hmac.compare_digest(redeem, redeem_script)
@@ -292,7 +302,7 @@ def is_refund_spend(script_sig: bytes, redeem_script: bytes) -> bool:
 def extract_claim_secret(script_sig: bytes, secret_hash: bytes) -> Optional[bytes]:
     """Pull the 32-byte preimage out of a claim-branch scriptSig.
 
-    Accepts ONLY the exact shape [OP_1][sig][32-byte secret][redeem] and
+    Accepts ONLY the exact shape [sig][32-byte secret][OP_1][redeem] and
     only when SHA-256(secret) == secret_hash. Anything else (refund branch,
     malformed push sequence, wrong hash) returns None — absence of a
     secret is never inferred from a script we could not parse.
@@ -303,7 +313,7 @@ def extract_claim_secret(script_sig: bytes, secret_hash: bytes) -> Optional[byte
         return None
     if len(pushes) != 4:
         return None
-    selector, sig, secret, _redeem = pushes
+    sig, secret, selector, _redeem = pushes
     if selector != bytes([OP_1]) or len(secret) != 32:
         return None
     if not sig:
