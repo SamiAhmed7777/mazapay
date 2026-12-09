@@ -6,6 +6,7 @@ genuine scriptSigs rather than hand-fed answers.
 """
 import hashlib
 import os
+import struct
 import unittest
 from unittest import mock
 
@@ -15,7 +16,9 @@ from mazapay import store, swaps  # noqa: E402
 from mazapay.swapbase import (  # noqa: E402
     OP_0,
     OP_1,
+    P2PKH_VERSION,
     P2SH_VERSION,
+    _varint,
     b58check_decode,
     b58check_encode,
     build_htlc_redeem,
@@ -39,6 +42,7 @@ from mazapay.swapchain import MockSwapChain, SwapChainError  # noqa: E402
 
 CP_PUBKEY = "02" + "aa" * 32
 DEST = b"\x76\xa9\x14" + b"\x33" * 20 + b"\x88\xac"
+DEST_ADDR = b58check_encode(P2PKH_VERSION, b"\x33" * 20)
 
 GENESIS_TX = (
     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff"
@@ -537,6 +541,139 @@ class TestRipemd160Pure(unittest.TestCase):
         fallback_addr = p2sh_address(redeem)          # forced fallback
         self.mod._hashlib_has_ripemd160 = self._orig  # back to the fast path
         self.assertEqual(fallback_addr, p2sh_address(redeem))
+
+
+class TestParserHardening(unittest.TestCase):
+    """Every rejection path a malformed script or transaction must take.
+
+    These are the branches that decide whether a hostile or corrupt input is
+    refused or silently misread as a claim, a refund, or a funding output.
+    """
+
+    def test_pushdata2_and_pushdata4_roundtrip_and_truncate(self):
+        self.assertEqual(parse_script_pushes(b"\x4d" + struct.pack("<H", 3) + b"abc"), [b"abc"])
+        self.assertEqual(parse_script_pushes(b"\x4e" + struct.pack("<I", 3) + b"abc"), [b"abc"])
+
+        with self.assertRaises(ValueError):  # header cut short
+            parse_script_pushes(b"\x4d\x01")
+        with self.assertRaises(ValueError):  # payload cut short
+            parse_script_pushes(b"\x4d" + struct.pack("<H", 10) + b"abc")
+        with self.assertRaises(ValueError):
+            parse_script_pushes(b"\x4e\x01\x02")
+        with self.assertRaises(ValueError):
+            parse_script_pushes(b"\x4e" + struct.pack("<I", 10) + b"abc")
+
+    def test_empty_signature_push_is_never_a_valid_spend(self):
+        """A zero-length PUSHDATA1 sig must not pass as a signed spend."""
+        secret = b"\x11" * 32
+        s_hash = sha256(secret)
+        redeem = build_htlc_redeem(
+            s_hash, bytes.fromhex(CP_PUBKEY), bytes.fromhex("03" + "bb" * 32), 900_000
+        )
+        empty_sig = b"\x4c\x00"
+
+        claim = empty_sig + encode_push(secret) + bytes([OP_1]) + encode_push(redeem)
+        self.assertIsNone(extract_claim_secret(claim, s_hash))
+
+        refund = empty_sig + bytes([OP_0]) + encode_push(redeem)
+        self.assertFalse(is_refund_spend(refund, redeem))
+
+    def test_unparseable_script_is_never_a_spend(self):
+        redeem = build_htlc_redeem(
+            sha256(b"x"), bytes.fromhex(CP_PUBKEY), bytes.fromhex("03" + "bb" * 32), 900_000
+        )
+        broken = b"\x4c\x50" + b"\x00" * 4  # PUSHDATA1 claims 0x50 bytes, supplies 4
+        self.assertFalse(is_refund_spend(broken, redeem))
+        self.assertIsNone(extract_claim_secret(broken, sha256(b"x")))
+
+    def test_varint_covers_every_width_and_refuses_negative(self):
+        self.assertEqual(_varint(0xFC), b"\xfc")
+        self.assertEqual(_varint(0xFD), b"\xfd\xfd\x00")
+        self.assertEqual(_varint(0xFFFF), b"\xfd\xff\xff")
+        self.assertEqual(_varint(0x10000), b"\xfe\x00\x00\x01\x00")
+        self.assertEqual(_varint(0xFFFFFFFF), b"\xfe\xff\xff\xff\xff")
+        self.assertEqual(_varint(0x100000000), b"\xff\x00\x00\x00\x00\x01\x00\x00\x00")
+        with self.assertRaises(ValueError):
+            _varint(-1)
+
+    def test_long_scripts_roundtrip_through_the_wide_varints(self):
+        for size in (300, 70_000):  # 0xFD and 0xFE script-length widths
+            raw = serialize_raw_tx(
+                inputs=[("ab" * 32, 1, b"\x00" * size, 0xFFFFFFFE)],
+                outputs=[(12345, p2sh_script_pubkey(b"\x00" * 20))],
+                locktime=7,
+            )
+            parsed = parse_raw_tx(raw.hex())
+            self.assertEqual(len(parsed["vin"][0]["script_sig"]), size * 2)
+            self.assertEqual(parsed["locktime"], 7)
+
+    def test_huge_declared_script_length_is_truncated_not_read(self):
+        raw = (
+            struct.pack("<i", 1)
+            + b"\x01"
+            + bytes.fromhex("ab" * 32)[::-1]
+            + struct.pack("<I", 0)
+            + b"\xff" + struct.pack("<Q", 2 ** 40)
+            + b"\x00" * 8
+        )
+        with self.assertRaises(ValueError):
+            parse_raw_tx(raw.hex())
+
+    def test_segwit_and_implausible_counts_are_refused(self):
+        self.assertIn("segwit", self._err((struct.pack("<i", 1) + b"\x00\x01").hex()))
+        self.assertIn("input count", self._err((struct.pack("<i", 1) + b"\xfd\xff\xff").hex()))
+
+        one_input = (
+            struct.pack("<i", 1)
+            + b"\x01"
+            + bytes.fromhex("ab" * 32)[::-1]
+            + struct.pack("<I", 0)
+            + b"\x00"
+            + struct.pack("<I", 0xFFFFFFFF)
+        )
+        self.assertIn("output count", self._err((one_input + b"\xfd\xff\xff").hex()))
+
+    def test_trailing_bytes_and_truncation_are_refused(self):
+        raw = serialize_raw_tx(
+            inputs=[("ab" * 32, 1, b"", 0xFFFFFFFE)],
+            outputs=[(12345, p2sh_script_pubkey(b"\x00" * 20))],
+            locktime=0,
+        )
+        self.assertIn("trailing", self._err((raw + b"\x00").hex()))
+        self.assertIn("truncated", self._err(raw[:-3].hex()))
+
+    @staticmethod
+    def _err(raw_hex: str) -> str:
+        try:
+            parse_raw_tx(raw_hex)
+        except ValueError as exc:
+            return str(exc)
+        raise AssertionError(f"expected a refusal, parsed cleanly: {raw_hex[:40]}")
+
+    def test_serializer_validates_txid_and_value_range(self):
+        good_out = [(12345, p2sh_script_pubkey(b"\x00" * 20))]
+        with self.assertRaises(ValueError):
+            serialize_raw_tx([("ab" * 16, 0, b"", 0)], good_out)
+        with self.assertRaises(ValueError):
+            serialize_raw_tx([("zz" * 32, 0, b"", 0)], good_out)
+        with self.assertRaises(ValueError):
+            serialize_raw_tx([("ab" * 32, 0, b"", 0)], [(-1, p2sh_script_pubkey(b"\x00" * 20))])
+        with self.assertRaises(ValueError):
+            serialize_raw_tx(
+                [("ab" * 32, 0, b"", 0)],
+                [(21_000_000 * 100_000_000 + 1, p2sh_script_pubkey(b"\x00" * 20))],
+            )
+
+    def test_refund_tx_refuses_a_non_positive_or_unaffordable_fee(self):
+        redeem = build_htlc_redeem(
+            sha256(b"x"), bytes.fromhex(CP_PUBKEY), bytes.fromhex("03" + "bb" * 32), 900_000
+        )
+        with self.assertRaises(ValueError):
+            build_refund_tx("ab" * 32, 0, 100_000, redeem, DEST_ADDR, 0, 900_000)
+        with self.assertRaises(ValueError):
+            build_refund_tx("ab" * 32, 0, 100_000, redeem, DEST_ADDR, 100_000, 900_000)
+        ok = build_refund_tx("ab" * 32, 0, 100_000, redeem, DEST_ADDR, 1_000, 900_000)
+        self.assertTrue(ok)
 
 
 class FakeRpc:
