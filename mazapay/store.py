@@ -99,6 +99,18 @@ CREATE TABLE IF NOT EXISTS sw_swaps (
     refunded_ts REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sw_swaps_status ON sw_swaps(status);
+
+-- Offer-role preimages between escrow creation and funding. Deliberately a
+-- separate table: no API view reads it, and sw_swaps.secret stays NULL until
+-- the escrow is observed on chain, so "secret not exposed before funding" is
+-- still true of every surface that exists. Holding it here rather than in
+-- process memory is what lets a restart between create and fund still lock the
+-- swap WITH its preimage instead of stranding the escrow.
+CREATE TABLE IF NOT EXISTS sw_swap_secrets (
+    swap_id TEXT PRIMARY KEY,
+    secret TEXT NOT NULL,             -- preimage (hex)
+    created_ts REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -819,6 +831,35 @@ def swap_transition(
                 {"from": list(from_statuses), "to": to_status, **fields},
             )
     return won
+
+
+def swap_secret_put(swap_id: str, secret_hex: str) -> None:
+    """Hold an offer-role preimage durably until the escrow is funded.
+
+    The audit row records that a secret is held, never the secret itself.
+    """
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO sw_swap_secrets (swap_id, secret, created_ts)"
+            " VALUES (?,?,?)",
+            (swap_id, secret_hex, time.time()),
+        )
+        append_audit(conn, "swap", swap_id, "secret_held", {})
+
+
+def swap_secret_peek(swap_id: str) -> Optional[str]:
+    """Read the held preimage without removing it (a lost CAS must not eat it)."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT secret FROM sw_swap_secrets WHERE swap_id=?", (swap_id,)
+        ).fetchone()
+    return row["secret"] if row else None
+
+
+def swap_secret_delete(swap_id: str) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM sw_swap_secrets WHERE swap_id=?", (swap_id,))
+        append_audit(conn, "swap", swap_id, "secret_released", {})
 
 
 def swaps_needing_watch() -> List[Dict[str, Any]]:

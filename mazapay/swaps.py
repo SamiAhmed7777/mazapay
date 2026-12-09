@@ -52,7 +52,6 @@ COIN = Decimal(100_000_000)
 
 # In-memory preimages for swaps that are created but not yet funded. Keyed by
 # swap id. Never persisted before funding (property 1 above).
-_PENDING_SECRETS: Dict[str, bytes] = {}
 
 # A worker that is mid-flight (sending funds, or signing/broadcasting a
 # refund) holds the row in one of these states so no second worker repeats the
@@ -141,9 +140,12 @@ def create_swap(
 ) -> Dict[str, Any]:
     """Build the escrow (redeem script + P2SH address) and persist the swap.
 
-    For role 'offer' a fresh 32-byte preimage is generated here and held in
-    memory only; its SHA-256 hash is what the counterparty sees. For role
-    'accept' the caller supplies the counterparty's hash.
+    For role 'offer' a fresh 32-byte preimage is generated here and held
+    durably in sw_swap_secrets until the escrow is funded; its SHA-256 hash is
+    what the counterparty sees. No API view reads that table and
+    sw_swaps.secret stays NULL until funding, so the preimage is not exposed
+    before the escrow exists. For role 'accept' the caller supplies the
+    counterparty's hash.
     """
     if role not in ("offer", "accept"):
         raise SwapError("role must be 'offer' or 'accept'")
@@ -190,7 +192,7 @@ def create_swap(
         }
     )
     if preimage is not None:
-        _PENDING_SECRETS[row["id"]] = preimage
+        store.swap_secret_put(row["id"], preimage.hex())
     return public_view(row)
 
 
@@ -202,10 +204,12 @@ def create_swap(
 def _lock_from_funding(swap_id: str, row: Dict[str, Any], funded: Dict[str, Any]) -> bool:
     """Move a reserved swap to 'locked' once its escrow is known to exist.
 
-    The preimage is persisted here and only here: at this point the escrow is
-    on chain, so property 1 still holds.
+    The preimage moves into sw_swaps.secret here and only here: at this point
+    the escrow is on chain, so property 1 still holds. It is READ before the
+    compare-and-set and deleted only after winning it, so a caller that loses
+    the race cannot consume the preimage the winner still needs.
     """
-    preimage = _PENDING_SECRETS.pop(swap_id, None)
+    held = store.swap_secret_peek(swap_id)
     fields: Dict[str, Any] = {
         "funding_txid": funded["txid"],
         "funding_height": int(funded["height"]),
@@ -213,11 +217,14 @@ def _lock_from_funding(swap_id: str, row: Dict[str, Any], funded: Dict[str, Any]
         "escrow_value_sat": int(funded["satoshis"]),
         "scan_height": max(0, int(funded["height"]) - 1),
     }
-    if preimage is not None:
-        fields["secret"] = preimage.hex()
-    return store.swap_transition(
+    if held is not None:
+        fields["secret"] = held
+    won = store.swap_transition(
         swap_id, ("funding_reserved",), "locked", fields=fields, event="funded"
     )
+    if won and held is not None:
+        store.swap_secret_delete(swap_id)
+    return won
 
 
 def fund_swap(swap_id: str, chain: Any = None) -> Dict[str, Any]:

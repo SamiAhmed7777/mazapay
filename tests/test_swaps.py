@@ -12,12 +12,15 @@ os.environ.setdefault("MAZAPAY_DB", "/tmp/mazapay-swaps-test.sqlite3")
 
 from mazapay import store, swaps  # noqa: E402
 from mazapay.swapbase import (  # noqa: E402
+    OP_0,
+    OP_1,
     P2SH_VERSION,
     b58check_decode,
     b58check_encode,
     build_htlc_redeem,
     build_refund_tx,
     claim_script_sig,
+    encode_push,
     encode_script_num,
     extract_claim_secret,
     hash160,
@@ -125,6 +128,36 @@ class TestPrimitives(unittest.TestCase):
         # truncated push must raise, never silently truncate
         with self.assertRaises(ValueError):
             parse_script_pushes(b"\x4c\x50" + b"\x00" * 10)
+
+    def test_legacy_selector_first_layout_is_rejected(self):
+        """Pin the consensus bug: the selector must sit next to the redeem push.
+
+        Pushing OP_1/OP_0 first makes OP_IF test the signature, so the spend
+        takes the wrong branch and OP_EQUALVERIFY fails on chain. Both parsers
+        must reject that shape rather than describe it as a valid claim/refund.
+        """
+        secret = b"\x11" * 32
+        s_hash = sha256(secret)
+        redeem = build_htlc_redeem(
+            s_hash, bytes.fromhex("02" + "11" * 32), bytes.fromhex("03" + "22" * 32), 900000
+        )
+        sig = b"\x30" * 70
+
+        legacy_claim = (
+            bytes([OP_1]) + encode_push(sig) + encode_push(secret) + encode_push(redeem)
+        )
+        legacy_refund = bytes([OP_0]) + encode_push(sig) + encode_push(redeem)
+
+        self.assertIsNone(extract_claim_secret(legacy_claim, s_hash))
+        self.assertFalse(is_refund_spend(legacy_claim, redeem))
+        self.assertFalse(is_refund_spend(legacy_refund, redeem))
+        self.assertIsNone(extract_claim_secret(legacy_refund, s_hash))
+
+        # The shipped layouts still parse.
+        good_claim = claim_script_sig(secret, sig, redeem)
+        good_refund = refund_script_sig(sig, redeem)
+        self.assertEqual(extract_claim_secret(good_claim, s_hash), secret)
+        self.assertTrue(is_refund_spend(good_refund, redeem))
 
     def test_op0_is_a_selector_not_an_empty_push(self):
         self.assertEqual(parse_script_pushes(b"\x00"), [b"\x00"])
@@ -730,6 +763,63 @@ class TestConcurrencyAndRecovery(unittest.TestCase):
         self.assertEqual(len(errors), 1, "the losing funder must be refused")
         self.assertEqual(errors[0].status, 409)
         self.assertEqual(store.get_swap(sid)["status"], "locked")
+
+    def test_restart_between_create_and_fund_keeps_the_preimage(self):
+        """A crash between create and fund must not strand the escrow.
+
+        The preimage used to live only in a process dict, so a restart between
+        create_swap and fund_swap locked the swap with secret=NULL: the
+        counterparty could never claim, and this side could never claim the
+        other leg. It is held durably now.
+        """
+        chain = MockSwapChain()
+        sid, row = self._new_swap(chain)
+        assert row is not None
+
+        # Nothing in-process survives a restart; the store is the only source.
+        self.assertIsNone(store.get_swap(sid)["secret"], "sw_swaps.secret stays NULL pre-funding")
+        held = store.swap_secret_peek(sid)
+        self.assertIsNotNone(held, "the preimage must be held durably, not in memory")
+        assert held is not None
+        self.assertEqual(sha256(bytes.fromhex(held)), bytes.fromhex(row["secret_hash"]))
+
+        out = swaps.fund_swap(sid, chain=chain)
+        after = store.get_swap(sid)
+        assert after is not None
+        self.assertEqual(out["status"], "locked")
+        self.assertEqual(after["secret"], held, "funding must carry the held preimage into the record")
+        self.assertIsNone(store.swap_secret_peek(sid), "the hold row is released once funded")
+
+    def test_preimage_is_not_exposed_before_funding(self):
+        """Holding it durably must not put it on any surface."""
+        chain = MockSwapChain()
+        sid, _row = self._new_swap(chain)
+
+        row = store.get_swap(sid)
+        assert row is not None
+        view = swaps.public_view(row)
+        self.assertNotIn("secret", view, "the public view must not carry the preimage")
+        self.assertIsNone(row["secret"], "sw_swaps.secret stays NULL pre-funding")
+        self.assertIsNotNone(store.swap_secret_peek(sid))
+
+    def test_lost_cas_does_not_consume_the_preimage(self):
+        """A funder that loses the compare-and-set must not eat the secret."""
+        chain = MockSwapChain()
+        sid, row = self._new_swap(chain)
+        assert row is not None
+        held = store.swap_secret_peek(sid)
+        self.assertIsNotNone(held)
+        assert held is not None
+
+        # Reserve behind the engine's back so the next lock attempt loses.
+        store.swap_transition(sid, ("awaiting_funding",), "locked", event="raced")
+        won = swaps._lock_from_funding(
+            sid, row, {"txid": "00" * 32, "height": 1, "vout": 0, "satoshis": int(row["satoshis"])}
+        )
+        self.assertFalse(won)
+        self.assertEqual(
+            store.swap_secret_peek(sid), held, "a lost race must leave the preimage intact"
+        )
 
     def test_lost_funding_response_is_adopted_from_chain(self):
         chain = MockSwapChain()
