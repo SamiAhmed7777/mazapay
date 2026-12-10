@@ -115,6 +115,32 @@ CREATE TABLE IF NOT EXISTS sw_swap_secrets (
     secret TEXT NOT NULL,             -- preimage (hex)
     created_ts REAL NOT NULL
 );
+-- The far (counterparty-chain) leg of a swap. One row per swap, keyed by
+-- swap_id: the MAZA leg lives in sw_swaps, this is the escrow on BTC/LTC/DOGE
+-- that uses the SAME secret hash. Nothing here is a private key -- the engine
+-- never holds a foreign key, it only watches, builds unsigned spends and
+-- verifies what a client signed.
+CREATE TABLE IF NOT EXISTS sw_swap_foreign (
+    swap_id TEXT PRIMARY KEY,
+    target_chain TEXT NOT NULL,
+    claim_pubkey TEXT NOT NULL,        -- OUR foreign pubkey: we claim this leg
+    refund_pubkey TEXT NOT NULL,       -- counterparty's foreign pubkey
+    redeem_hex TEXT NOT NULL,
+    address TEXT NOT NULL,
+    locktime INTEGER NOT NULL,         -- CLTV height on the FOREIGN chain
+    status TEXT NOT NULL,              -- awaiting_funding|funded|claim_pending|claim_uncertain|claimed|refunded
+    funding_txid TEXT,
+    funding_vout INTEGER,
+    funding_value_sat INTEGER,
+    funding_height INTEGER,
+    scan_height INTEGER,
+    claim_txid TEXT,                   -- known before broadcast
+    claim_address TEXT,
+    created_ts REAL NOT NULL,
+    updated_ts REAL NOT NULL,
+    claimed_ts REAL,
+    refunded_ts REAL
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -872,6 +898,111 @@ def swaps_needing_watch() -> List[Dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM sw_swaps WHERE status IN"
             " ('locked','refund_uncertain','refund_signing','funding_reserved')"
+            " ORDER BY created_ts ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --- far (counterparty-chain) leg -------------------------------------------
+# Same discipline as sw_swaps: identity fields (redeem script, address,
+# locktime) are written once at attach time, and every later status change is a
+# compare-and-set so two reconcilers can never both claim one far leg.
+
+_FOREIGN_COLUMNS = frozenset(
+    {
+        "swap_id", "target_chain", "claim_pubkey", "refund_pubkey", "redeem_hex",
+        "address", "locktime", "status", "funding_txid", "funding_vout",
+        "funding_value_sat", "funding_height", "scan_height", "claim_txid",
+        "claim_address", "created_ts", "updated_ts", "claimed_ts", "refunded_ts",
+    }
+)
+
+
+def foreign_create(fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Attach a far leg. Returns None when the swap already has one."""
+    unknown = [k for k in fields if k not in _FOREIGN_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown foreign-leg columns: {unknown}")
+    row = dict(fields)
+    now = time.time()
+    row.setdefault("created_ts", now)
+    row.setdefault("updated_ts", now)
+    row.setdefault("status", "awaiting_funding")
+    cols = ", ".join(row)
+    marks = ", ".join("?" for _ in row)
+    with db() as conn:
+        cur = conn.execute(
+            f"INSERT OR IGNORE INTO sw_swap_foreign ({cols}) VALUES ({marks})",
+            tuple(row.values()),
+        )
+        if cur.rowcount != 1:
+            return None
+        append_audit(conn, "swap_foreign", row["swap_id"], "attached", {"status": row["status"]})
+    return foreign_get(row["swap_id"])
+
+
+def foreign_get(swap_id: str) -> Optional[Dict[str, Any]]:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM sw_swap_foreign WHERE swap_id=?", (swap_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def foreign_update(swap_id: str, fields: Dict[str, Any], event: str) -> None:
+    """Non-status write (scan cursors, funding facts). Audited."""
+    if not fields:
+        return
+    unknown = [k for k in fields if k not in _FOREIGN_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown foreign-leg columns: {unknown}")
+    fields = {**fields, "updated_ts": time.time()}
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with db() as conn:
+        conn.execute(
+            f"UPDATE sw_swap_foreign SET {cols} WHERE swap_id=?", (*fields.values(), swap_id)
+        )
+        append_audit(conn, "swap_foreign", swap_id, event, fields)
+
+
+def foreign_transition(
+    swap_id: str,
+    from_statuses: Tuple[str, ...],
+    to_status: str,
+    fields: Optional[Dict[str, Any]] = None,
+    event: str = "transition",
+) -> bool:
+    """Atomic compare-and-set on far-leg status across a SET of source states."""
+    fields = dict(fields or {})
+    unknown = [k for k in fields if k not in _FOREIGN_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown foreign-leg columns: {unknown}")
+    fields["updated_ts"] = time.time()
+    cols = ", ".join(["status=?"] + [f"{k}=?" for k in fields])
+    placeholders = ", ".join("?" for _ in from_statuses)
+    with db() as conn:
+        cur = conn.execute(
+            f"UPDATE sw_swap_foreign SET {cols} WHERE swap_id=? AND status IN ({placeholders})",
+            (to_status, *fields.values(), swap_id, *from_statuses),
+        )
+        won = cur.rowcount == 1
+        if won:
+            append_audit(
+                conn,
+                "swap_foreign",
+                swap_id,
+                event,
+                {"from": list(from_statuses), "to": to_status, **fields},
+            )
+    return won
+
+
+def foreign_legs_needing_watch() -> List[Dict[str, Any]]:
+    """Far legs the reconciler must keep scanning: attached and not terminal."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM sw_swap_foreign WHERE status IN"
+            " ('awaiting_funding','funded','claim_pending','claim_uncertain')"
             " ORDER BY created_ts ASC"
         ).fetchall()
     return [dict(r) for r in rows]

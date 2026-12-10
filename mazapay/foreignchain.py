@@ -61,7 +61,10 @@ class ForeignParams:
     with mempool conditions and must not be baked into a constant.
     """
 
-    __slots__ = ("code", "name", "p2pkh_version", "p2sh_version", "wif_version", "cointype")
+    __slots__ = (
+        "code", "name", "p2pkh_version", "p2sh_version", "wif_version", "cointype",
+        "block_seconds",
+    )
 
     def __init__(
         self,
@@ -71,6 +74,7 @@ class ForeignParams:
         p2sh_version: int,
         wif_version: int,
         cointype: int,
+        block_seconds: int = 600,
     ) -> None:
         self.code = code
         self.name = name
@@ -78,6 +82,9 @@ class ForeignParams:
         self.p2sh_version = p2sh_version
         self.wif_version = wif_version
         self.cointype = cointype
+        # Target spacing, used to compare the two legs' deadlines in
+        # wall-clock time. A chain property, not an operator setting.
+        self.block_seconds = int(block_seconds)
 
     def escrow_address(self, redeem_script: bytes) -> str:
         return p2sh_address(redeem_script, self.p2sh_version)
@@ -93,9 +100,9 @@ class ForeignParams:
 # against real mainnet addresses by tools/verify_foreign_chains.py -- do not
 # edit them without re-running that check.
 FOREIGN_PARAMS: Dict[str, ForeignParams] = {
-    "BTC": ForeignParams("BTC", "Bitcoin", 0x00, 0x05, 0x80, 0),
-    "LTC": ForeignParams("LTC", "Litecoin", 0x30, 0x32, 0xB0, 2),
-    "DOGE": ForeignParams("DOGE", "Dogecoin", 0x1E, 0x16, 0x9E, 3),
+    "BTC": ForeignParams("BTC", "Bitcoin", 0x00, 0x05, 0x80, 0, block_seconds=600),
+    "LTC": ForeignParams("LTC", "Litecoin", 0x30, 0x32, 0xB0, 2, block_seconds=150),
+    "DOGE": ForeignParams("DOGE", "Dogecoin", 0x1E, 0x16, 0x9E, 3, block_seconds=60),
 }
 
 

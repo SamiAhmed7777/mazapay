@@ -161,3 +161,10 @@ CASH_DISBURSEMENT_COLUMNS = [
 MIP_DEFAULT_BANK_CODE = os.environ.get("MAZAPAY_MIP_BANK_CODE", "CMAZA")
 MIP_DEFAULT_GL_ACCOUNT = os.environ.get("MAZAPAY_MIP_GL_ACCOUNT", "10100")
 MIP_CURRENCY_CODE = os.environ.get("MAZAPAY_MIP_CURRENCY", "USD")
+
+# --- far (counterparty-chain) leg ------------------------------------------
+# Wall-clock, not blocks: the two legs live on chains with different block
+# times, so the deadline ordering between them can only be compared in seconds.
+SWAP_MAZA_BLOCK_S = 120          # MazaCoin nPowTargetSpacing (chainparams.cpp)
+SWAP_FOREIGN_REFUND_S = 86_400   # default far-leg refund window (24h)
+SWAP_LEG_SAFETY_MARGIN_S = 3_600  # gap required between the two refund deadlines

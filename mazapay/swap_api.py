@@ -11,6 +11,7 @@ from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
 
 from . import config, swaps
+from .foreignchain import ForeignChainError
 from .swapchain import SwapChainError
 
 
@@ -47,6 +48,11 @@ def register(handler_cls: Any, routes: list) -> None:
             ("GET", re.compile(r"^/swaps/([\w-]+)$"), "swap_get", True),
             ("POST", re.compile(r"^/swaps/([\w-]+)/fund$"), "swap_fund", True),
             ("POST", re.compile(r"^/swaps/([\w-]+)/reconcile$"), "swap_reconcile", True),
+            ("POST", re.compile(r"^/swaps/([\w-]+)/foreign$"), "swap_foreign_attach", True),
+            ("GET", re.compile(r"^/swaps/([\w-]+)/foreign$"), "swap_foreign_get", True),
+            ("POST", re.compile(r"^/swaps/([\w-]+)/foreign/reconcile$"), "swap_foreign_reconcile", True),
+            ("POST", re.compile(r"^/swaps/([\w-]+)/foreign/claim-unsigned$"), "swap_foreign_claim_unsigned", True),
+            ("POST", re.compile(r"^/swaps/([\w-]+)/foreign/claim$"), "swap_foreign_claim", True),
         ]
     )
 
@@ -116,11 +122,93 @@ def register(handler_cls: Any, routes: list) -> None:
         except SwapChainError as exc:
             return self._json(502, {"error": f"chain unavailable: {exc}"})
 
+    # --- far (counterparty-chain) leg ---------------------------------------
+    # Same token gate as the MAZA leg: a far-leg view carries the escrow
+    # script and the claim-unsigned route carries the preimage.
+
+    def _swap_foreign_attach(self, swap_id: str) -> None:
+        try:
+            _require_token_configured()
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        body = self._body()
+        try:
+            leg = swaps.attach_foreign_leg(
+                swap_id,
+                claim_pubkey=str(body.get("claim_pubkey", "")),
+                refund_pubkey=str(body.get("refund_pubkey", "")),
+                refund_blocks=body.get("refund_blocks"),
+            )
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        except ForeignChainError as exc:
+            return self._json(502, {"error": f"foreign chain unavailable: {exc}"})
+        except SwapChainError as exc:
+            return self._json(502, {"error": f"chain unavailable: {exc}"})
+        return self._json(201, leg)
+
+    def _swap_foreign_get(self, swap_id: str) -> None:
+        try:
+            _require_token_configured()
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        try:
+            return self._json(200, swaps.get_foreign_leg(swap_id))
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+
+    def _swap_foreign_reconcile(self, swap_id: str) -> None:
+        try:
+            _require_token_configured()
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        try:
+            return self._json(200, swaps.reconcile_foreign_leg(swap_id))
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        except ForeignChainError as exc:
+            return self._json(502, {"error": f"foreign chain unavailable: {exc}"})
+
+    def _swap_foreign_claim_unsigned(self, swap_id: str) -> None:
+        try:
+            _require_token_configured()
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        body = self._body()
+        try:
+            out = swaps.foreign_claim_unsigned(
+                swap_id,
+                claim_address=str(body.get("claim_address", "")),
+                fee_sat=body.get("fee_sat"),
+            )
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        return self._json(200, out)
+
+    def _swap_foreign_claim(self, swap_id: str) -> None:
+        try:
+            _require_token_configured()
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        body = self._body()
+        try:
+            leg = swaps.submit_foreign_claim(swap_id, str(body.get("signed_hex", "")))
+        except swaps.SwapError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        except ForeignChainError as exc:
+            return self._json(502, {"error": f"foreign chain unavailable: {exc}"})
+        return self._json(200, leg)
+
     for name, fn in (
         ("swaps_post", _swaps_post),
         ("swaps_get", _swaps_get),
         ("swap_get", _swap_get),
         ("swap_fund", _swap_fund),
         ("swap_reconcile", _swap_reconcile),
+        ("swap_foreign_attach", _swap_foreign_attach),
+        ("swap_foreign_get", _swap_foreign_get),
+        ("swap_foreign_reconcile", _swap_foreign_reconcile),
+        ("swap_foreign_claim_unsigned", _swap_foreign_claim_unsigned),
+        ("swap_foreign_claim", _swap_foreign_claim),
     ):
         setattr(handler_cls, f"_{name}", fn)

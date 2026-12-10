@@ -46,6 +46,16 @@ from .swapbase import (
     sha256,
     txid_of,
 )
+from .foreign_leg import (
+    ForeignLegError,
+    build_foreign_claim_unsigned,
+    verify_foreign_claim,
+)
+from .foreignchain import (
+    ForeignChainError,
+    get_foreign_chain,
+    params_for as foreign_params_for,
+)
 from .swapchain import SwapChainError, get_swap_chain
 
 COIN = Decimal(100_000_000)
@@ -604,3 +614,369 @@ def get_swap(swap_id: str) -> Dict[str, Any]:
 
 def list_swaps(status: Optional[str] = None) -> List[Dict[str, Any]]:
     return [public_view(r) for r in store.list_swaps(status)]
+
+
+# ---------------------------------------------------------------------------
+# far (counterparty-chain) leg
+# ---------------------------------------------------------------------------
+# The MAZA leg is tracked in sw_swaps; this is the escrow on the counterparty
+# chain that uses the SAME secret hash. The engine stays custody-free here: it
+# watches the foreign chain, builds the unsigned claim, verifies what a client
+# signed, and broadcasts only verified bytes. It never holds a foreign key.
+
+
+def _check_deadline_order(role: str, maza_remaining_s: int, foreign_remaining_s: int) -> None:
+    """Refuse a far leg whose refund deadline races the MAZA leg's.
+
+    The two legs settle in a fixed order, and the deadline ordering is what
+    makes that order safe:
+
+    * offer  — we hold the preimage and claim the far leg FIRST, which reveals
+      it. The counterparty must still be able to claim our MAZA leg afterwards,
+      so OUR MAZA refund has to be the LATER deadline.
+    * accept — the counterparty holds the preimage and claims our MAZA leg
+      first. We must still be able to claim the far leg afterwards, so THEIR
+      refund has to be the LATER deadline.
+
+    Blocks cannot be compared across chains (MAZA targets 2 minutes, BTC 10),
+    so the comparison is in wall-clock seconds with a safety margin.
+    """
+    margin = int(config.SWAP_LEG_SAFETY_MARGIN_S)
+    if role == "offer":
+        if foreign_remaining_s + margin > maza_remaining_s:
+            raise SwapError(
+                "far-leg refund deadline must fall at least "
+                f"{margin}s before the MAZA refund deadline (offer role): "
+                f"far leg {foreign_remaining_s}s vs MAZA {maza_remaining_s}s",
+                409,
+            )
+    else:
+        if maza_remaining_s + margin > foreign_remaining_s:
+            raise SwapError(
+                "MAZA refund deadline must fall at least "
+                f"{margin}s before the far-leg refund deadline (accept role): "
+                f"MAZA {maza_remaining_s}s vs far leg {foreign_remaining_s}s",
+                409,
+            )
+
+
+def attach_foreign_leg(
+    swap_id: str,
+    claim_pubkey: str,
+    refund_pubkey: str,
+    refund_blocks: Optional[int] = None,
+    chain: Any = None,
+    foreign: Any = None,
+) -> Dict[str, Any]:
+    """Build the far leg's escrow script and persist it.
+
+    `claim_pubkey` is OURS on the foreign chain (we claim this leg);
+    `refund_pubkey` is the counterparty's. The secret hash is taken from the
+    MAZA leg, so one preimage settles both sides.
+    """
+    row = store.get_swap(swap_id)
+    if row is None:
+        raise SwapError("swap not found", 404)
+    if row["status"] in ("expired_unfunded", "refunded", "claimed"):
+        raise SwapError(f"swap is {row['status']}; no far leg can be attached", 409)
+    chain = chain or get_swap_chain()
+    try:
+        params = foreign_params_for(row["target_chain"])
+    except ForeignChainError as exc:
+        raise SwapError(str(exc), 400) from exc
+    claim = _validate_pubkey(claim_pubkey, "claim_pubkey")
+    refund = _validate_pubkey(refund_pubkey, "refund_pubkey")
+    foreign = foreign or get_foreign_chain(row["target_chain"])
+    try:
+        foreign_height = int(foreign.height())
+    except ForeignChainError as exc:
+        raise SwapError(f"foreign chain unavailable: {exc}", 502) from exc
+    if refund_blocks is None:
+        window = max(6, -(-int(config.SWAP_FOREIGN_REFUND_S) // int(params.block_seconds)))
+    else:
+        window = int(refund_blocks)
+    if window < 6:
+        raise SwapError("refund_blocks must be at least 6 blocks")
+    locktime = foreign_height + window
+
+    redeem = build_htlc_redeem(bytes.fromhex(row["secret_hash"]), claim, refund, locktime)
+    address = params.escrow_address(redeem)
+
+    try:
+        maza_height = int(chain.height())
+    except SwapChainError as exc:
+        raise SwapError(f"chain unavailable: {exc}", 502) from exc
+    _check_deadline_order(
+        row["role"],
+        max(0, int(row["locktime"]) - maza_height) * int(config.SWAP_MAZA_BLOCK_S),
+        window * int(params.block_seconds),
+    )
+
+    created = store.foreign_create(
+        {
+            "swap_id": swap_id,
+            "target_chain": row["target_chain"],
+            "claim_pubkey": claim.hex(),
+            "refund_pubkey": refund.hex(),
+            "redeem_hex": redeem.hex(),
+            "address": address,
+            "locktime": locktime,
+        }
+    )
+    if created is None:
+        raise SwapError("this swap already has a far leg", 409)
+    return foreign_public_view(created)
+
+
+def foreign_public_view(row: Dict[str, Any]) -> Dict[str, Any]:
+    """API shape for the far leg. Never carries the preimage."""
+    if not row:
+        return {}
+    return {
+        "swap_id": row["swap_id"],
+        "target_chain": row["target_chain"],
+        "status": row["status"],
+        "address": row["address"],
+        "locktime": int(row["locktime"]),
+        "redeem_script": row["redeem_hex"],
+        "claim_pubkey": row["claim_pubkey"],
+        "refund_pubkey": row["refund_pubkey"],
+        "funding_txid": row.get("funding_txid"),
+        "funding_vout": row.get("funding_vout"),
+        "funding_value_sat": row.get("funding_value_sat"),
+        "funding_height": row.get("funding_height"),
+        "claim_txid": row.get("claim_txid"),
+        "claim_address": row.get("claim_address"),
+        "created_ts": row.get("created_ts"),
+        "claimed_ts": row.get("claimed_ts"),
+        "refunded_ts": row.get("refunded_ts"),
+    }
+
+
+def get_foreign_leg(swap_id: str) -> Dict[str, Any]:
+    row = store.foreign_get(swap_id)
+    if row is None:
+        raise SwapError("far leg not found", 404)
+    return foreign_public_view(row)
+
+
+def reconcile_foreign_leg(swap_id: str, foreign: Any = None) -> Dict[str, Any]:
+    """Advance the far leg by at most one step. Safe to call repeatedly."""
+    row = store.foreign_get(swap_id)
+    if row is None:
+        raise SwapError("far leg not found", 404)
+    foreign = foreign or get_foreign_chain(row["target_chain"])
+    status = row["status"]
+
+    if status == "awaiting_funding":
+        try:
+            seen = foreign.find_funding(row["address"], 0)
+        except ForeignChainError:
+            return foreign_public_view(row)
+        if seen is None:
+            return foreign_public_view(row)
+        store.foreign_transition(
+            swap_id,
+            ("awaiting_funding",),
+            "funded",
+            fields={
+                "funding_txid": seen["txid"],
+                "funding_vout": int(seen["vout"]),
+                "funding_value_sat": int(seen["satoshis"]),
+                "funding_height": int(seen["height"]),
+                "scan_height": max(0, int(seen["height"]) - 1),
+            },
+            event="foreign_funded",
+        )
+        return foreign_public_view(store.foreign_get(swap_id) or {})
+
+    if status == "claim_pending":
+        age = time.time() - float(row.get("updated_ts") or row["created_ts"])
+        if age < IN_FLIGHT_TIMEOUT_S:
+            return foreign_public_view(row)
+        # The holder is clearly dead; an in-flight broadcast is now decidable
+        # from the recorded txid rather than assumed.
+        store.foreign_transition(
+            swap_id, ("claim_pending",), "claim_uncertain", event="claim_pending_stalled"
+        )
+        row = store.foreign_get(swap_id) or row
+        status = row["status"]
+
+    if status == "claim_uncertain":
+        txid = row.get("claim_txid")
+        if txid:
+            try:
+                conf = int(foreign.confirmations(txid))
+            except ForeignChainError:
+                return foreign_public_view(row)
+            if conf > 0:
+                store.foreign_transition(
+                    swap_id,
+                    ("claim_uncertain",),
+                    "claimed",
+                    fields={"claimed_ts": time.time()},
+                    event="foreign_claim_confirmed",
+                )
+                return foreign_public_view(store.foreign_get(swap_id) or {})
+        store.foreign_transition(
+            swap_id, ("claim_uncertain",), "funded", event="foreign_claim_released"
+        )
+        return foreign_public_view(store.foreign_get(swap_id) or {})
+
+    if status != "funded":
+        return foreign_public_view(row)
+
+    txid = row.get("funding_txid")
+    vout = row.get("funding_vout")
+    if not txid:
+        return foreign_public_view(row)
+    try:
+        live = foreign.escrow_outpoint(txid, int(vout))
+    except ForeignChainError:
+        return foreign_public_view(row)
+    if live is not None:
+        return foreign_public_view(row)  # still unspent
+
+    try:
+        scan_from = int(row["scan_height"] or row["funding_height"] or 0)
+        found = foreign.find_spend(txid, int(vout), scan_from, int(foreign.height()))
+    except ForeignChainError:
+        return foreign_public_view(row)
+    scanned_to = int(found.get("scanned_to", scan_from))
+    if not found.get("found"):
+        store.foreign_update(swap_id, {"scan_height": scanned_to}, "foreign_scan_advanced")
+        return foreign_public_view(store.foreign_get(swap_id) or {})
+
+    script_sig = bytes.fromhex(found.get("script_sig") or "")
+    redeem = bytes.fromhex(row["redeem_hex"])
+    swap = store.get_swap(swap_id) or {}
+    if is_refund_spend(script_sig, redeem):
+        store.foreign_transition(
+            swap_id,
+            ("funded", "claim_pending", "claim_uncertain"),
+            "refunded",
+            fields={"refunded_ts": time.time(), "scan_height": scanned_to},
+            event="foreign_refund_confirmed",
+        )
+        return foreign_public_view(store.foreign_get(swap_id) or {})
+
+    secret = extract_claim_secret(script_sig, bytes.fromhex(swap.get("secret_hash") or ""))
+    if secret is None:
+        store.foreign_update(swap_id, {"scan_height": scanned_to}, "foreign_unrecognised_spend")
+        return foreign_public_view(store.foreign_get(swap_id) or {})
+    store.foreign_transition(
+        swap_id,
+        ("funded", "claim_pending", "claim_uncertain"),
+        "claimed",
+        fields={
+            "claim_txid": found.get("txid"),
+            "claimed_ts": time.time(),
+            "scan_height": scanned_to,
+        },
+        event="foreign_claim_confirmed",
+    )
+    return foreign_public_view(store.foreign_get(swap_id) or {})
+
+
+def reconcile_all_foreign(foreign: Any = None) -> List[Dict[str, Any]]:
+    return [reconcile_foreign_leg(r["swap_id"], foreign=foreign)
+            for r in store.foreign_legs_needing_watch()]
+
+
+def foreign_claim_unsigned(
+    swap_id: str, claim_address: str, fee_sat: Optional[int] = None
+) -> Dict[str, Any]:
+    """Unsigned far-leg claim for a client to sign locally.
+
+    The claim branch needs the preimage in its scriptSig, so this is only
+    served once the engine actually knows it: an offer-role swap holds it from
+    funding, an accept-role swap only after the counterparty has claimed our
+    MAZA escrow and revealed it.
+    """
+    row = store.foreign_get(swap_id)
+    if row is None:
+        raise SwapError("far leg not found", 404)
+    if row["status"] != "funded":
+        raise SwapError(f"far leg is {row['status']}, not funded", 409)
+    swap = store.get_swap(swap_id)
+    if swap is None:
+        raise SwapError("swap not found", 404)
+    secret = swap.get("secret") or store.swap_secret_peek(swap_id)
+    if not secret:
+        raise SwapError("the far leg cannot be claimed until the preimage is known", 409)
+    try:
+        out = build_foreign_claim_unsigned(
+            row["target_chain"],
+            row["funding_txid"],
+            int(row["funding_vout"]),
+            int(row["funding_value_sat"]),
+            claim_address,
+            fee_sat,
+        )
+    except ForeignLegError as exc:
+        raise SwapError(str(exc), 400) from exc
+    out.update(
+        {
+            "swap_id": swap_id,
+            "redeem_script": row["redeem_hex"],
+            "secret_hash": swap["secret_hash"],
+            "secret": secret,
+        }
+    )
+    return out
+
+
+def submit_foreign_claim(swap_id: str, signed_hex: str, foreign: Any = None) -> Dict[str, Any]:
+    """Verify a client-signed far-leg claim, then broadcast it.
+
+    Verification runs BEFORE the reservation and the broadcast, and the
+    reservation is a compare-and-set taken BEFORE the broadcast, so exactly one
+    caller can put a claim on the wire. The txid is known before broadcasting,
+    so a lost response is reconcilable from chain rather than guessed at.
+    """
+    row = store.foreign_get(swap_id)
+    if row is None:
+        raise SwapError("far leg not found", 404)
+    if row["status"] != "funded":
+        raise SwapError(f"far leg is {row['status']}, not funded", 409)
+    swap = store.get_swap(swap_id)
+    if swap is None:
+        raise SwapError("swap not found", 404)
+    foreign = foreign or get_foreign_chain(row["target_chain"])
+    try:
+        verified = verify_foreign_claim(
+            row["target_chain"],
+            signed_hex,
+            row["redeem_hex"],
+            swap["secret_hash"],
+            funding_txid=row["funding_txid"],
+            funding_vout=int(row["funding_vout"]),
+            funding_value_sat=int(row["funding_value_sat"]),
+        )
+    except ForeignLegError as exc:
+        raise SwapError(f"claim rejected: {exc}", 400) from exc
+
+    claim_txid = verified["txid"]
+    if not store.foreign_transition(
+        swap_id, ("funded",), "claim_pending",
+        fields={"claim_txid": claim_txid}, event="foreign_claim_reserved",
+    ):
+        raise SwapError("a claim for this far leg is already in flight", 409)
+
+    try:
+        broadcast_txid = foreign.broadcast(signed_hex)
+    except ForeignChainError as exc:
+        store.foreign_transition(
+            swap_id, ("claim_pending",), "claim_uncertain", event="foreign_claim_broadcast_failed"
+        )
+        raise SwapError(f"broadcast failed: {exc}", 502) from exc
+    if broadcast_txid != claim_txid:
+        store.foreign_transition(
+            swap_id, ("claim_pending",), "claim_uncertain", event="foreign_claim_txid_mismatch"
+        )
+        raise SwapError("chain reported a different txid for the claim", 502)
+    store.foreign_transition(
+        swap_id, ("claim_pending",), "claimed",
+        fields={"claimed_ts": time.time()}, event="foreign_claimed",
+    )
+    return foreign_public_view(store.foreign_get(swap_id) or {})
