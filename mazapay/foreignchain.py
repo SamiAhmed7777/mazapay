@@ -96,9 +96,16 @@ class ForeignParams:
         )
 
 
-# Version bytes are consensus-level encoding constants. They are verified
-# against real mainnet addresses by tools/verify_foreign_chains.py -- do not
-# edit them without re-running that check.
+# Address version bytes are chain-level encoding constants: get them wrong and
+# a client funds an address this engine can never recognise, or the engine
+# builds a payout script for an address that belongs to another chain. Offline
+# tests cannot catch that -- the mock re-derives the address from the same
+# constant -- so they are checked against LIVE mainnet outputs by
+# tools/verify_foreign_chains.py, and the captured mainnet vectors are pinned
+# in tests/test_foreign_vectors.py. Do not edit these without re-running both.
+# `wif_version` and `cointype` are carried for client-side key derivation only;
+# they are not observable in on-chain outputs, are not covered by that tool,
+# and the engine never uses them (it holds no foreign key).
 FOREIGN_PARAMS: Dict[str, ForeignParams] = {
     "BTC": ForeignParams("BTC", "Bitcoin", 0x00, 0x05, 0x80, 0, block_seconds=600),
     "LTC": ForeignParams("LTC", "Litecoin", 0x30, 0x32, 0xB0, 2, block_seconds=150),
