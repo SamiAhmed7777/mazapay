@@ -219,6 +219,11 @@ class ForeignRpcChain:
             return 0
         return int(info.get("confirmations") or 0)
 
+    def txid_exists(self, txid: str) -> bool:
+        """Whether the node knows the tx (mempool or chain)."""
+        raw = self._call("getrawtransaction", txid)
+        return raw is not None
+
     # -- escrow liveness -----------------------------------------------------
     def find_funding(self, address: str, since_height: int = 0) -> Optional[Dict[str, Any]]:
         """Locate an unspent output paying `address`, or None.
@@ -366,6 +371,9 @@ class MockForeignChain:
         if not entry:
             return 0
         return max(1, self._height - entry["height"] + 1)
+
+    def txid_exists(self, txid: str) -> bool:
+        return txid in self._txs
 
     # -- funding -------------------------------------------------------------
     def fund_escrow(self, address: str, redeem_hex: str, satoshis: int) -> Dict[str, Any]:

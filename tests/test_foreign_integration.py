@@ -47,6 +47,19 @@ def _signed_claim(params, funding_txid, funding_vout, value_sat, redeem_hex, sec
     return raw.hex()
 
 
+class StubClaimChain:
+    """Stands in for the foreign chain during claim_uncertain recovery."""
+    def __init__(self, known: bool, conf: int) -> None:
+        self._known = known
+        self._conf = conf
+
+    def txid_exists(self, txid: str) -> bool:
+        return self._known
+
+    def confirmations(self, txid: str) -> int:
+        return self._conf
+
+
 class ForeignLegTestCase(unittest.TestCase):
     def setUp(self):
         if os.path.exists(os.environ["MAZAPAY_DB"]):
@@ -144,6 +157,32 @@ class TestAttach(ForeignLegTestCase):
         with self.assertRaises(swaps.SwapError) as ctx:
             swaps.submit_foreign_claim(sw["id"], "00" * 32, foreign=self.foreign)
         self.assertEqual(ctx.exception.status, 409)
+
+    def _force_claim_uncertain(self, sw, txid):
+        store.foreign_transition(sw["id"], ("funded",), "claim_pending",
+                                 fields={"claim_txid": txid}, event="foreign_claim_reserved")
+        store.foreign_transition(sw["id"], ("claim_pending",), "claim_uncertain",
+                                 event="claim_pending_stalled")
+
+    def test_claim_uncertain_recovery_distinguishes_absent_from_unconfirmed(self):
+        sw = swaps.fund_swap(self._offer()["id"], chain=self.chain)
+        leg = self._attach(sw["id"], refund_blocks=50)
+        self._fund_foreign(leg)
+        swaps.reconcile_foreign_leg(sw["id"], foreign=self.foreign)
+        # A txid the chain does not know: release the reservation.
+        self._force_claim_uncertain(sw, "ab" * 32)
+        out = swaps.reconcile_foreign_leg(sw["id"], foreign=StubClaimChain(False, 0))
+        self.assertEqual(out["status"], "funded")
+        # A txid the chain knows but that is not yet confirmed: keep it.
+        self._force_claim_uncertain(sw, "cd" * 32)
+        out = swaps.reconcile_foreign_leg(sw["id"], foreign=StubClaimChain(True, 0))
+        self.assertEqual(out["status"], "claim_uncertain")
+        store.foreign_transition(sw["id"], ("claim_uncertain",), "funded",
+                                 event="foreign_claim_released")
+        # A known txid that is confirmed: move to claimed.
+        self._force_claim_uncertain(sw, "ef" * 32)
+        out = swaps.reconcile_foreign_leg(sw["id"], foreign=StubClaimChain(True, 1))
+        self.assertEqual(out["status"], "claimed")
 
 
 class TestForeignFunding(ForeignLegTestCase):

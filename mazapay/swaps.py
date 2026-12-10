@@ -811,6 +811,16 @@ def reconcile_foreign_leg(swap_id: str, foreign: Any = None) -> Dict[str, Any]:
         txid = row.get("claim_txid")
         if txid:
             try:
+                known = foreign.txid_exists(txid)
+            except ForeignChainError:
+                return foreign_public_view(row)
+            if not known:
+                # The txid is definitely absent, so the reservation is dead.
+                store.foreign_transition(
+                    swap_id, ("claim_uncertain",), "funded", event="foreign_claim_released"
+                )
+                return foreign_public_view(store.foreign_get(swap_id) or {})
+            try:
                 conf = int(foreign.confirmations(txid))
             except ForeignChainError:
                 return foreign_public_view(row)
@@ -823,6 +833,9 @@ def reconcile_foreign_leg(swap_id: str, foreign: Any = None) -> Dict[str, Any]:
                     event="foreign_claim_confirmed",
                 )
                 return foreign_public_view(store.foreign_get(swap_id) or {})
+            # Known but unconfirmed: keep the reservation. A second claim
+            # could still double-spend once the tx confirms.
+            return foreign_public_view(row)
         store.foreign_transition(
             swap_id, ("claim_uncertain",), "funded", event="foreign_claim_released"
         )
