@@ -232,6 +232,48 @@ class TestForeignClaim(ForeignLegTestCase):
             swaps.submit_foreign_claim(sw["id"], out["unsigned_hex"], foreign=self.foreign)
         self.assertEqual(ctx.exception.status, 400)
 
+    def test_a_stale_reader_cannot_take_a_second_reservation(self):
+        """The reservation is enforced by the compare-and-set, not by the read.
+
+        A caller that read the leg while it was still `funded` must lose the
+        reservation once another caller has taken it -- otherwise two claims
+        reach the wire. The earlier read is handed a stale row here, so only
+        the compare-and-set can stop it.
+        """
+        sw, leg = self._ready()
+        secret = bytes.fromhex(sw["secret"])
+        signed = _signed_claim(
+            self.params, leg["funding_txid"], leg["funding_vout"],
+            leg["funding_value_sat"], leg["redeem_script"], secret,
+            _foreign_dest(self.params),
+        )
+        stale = dict(store.foreign_get(sw["id"]) or {})
+        self.assertEqual(stale["status"], "funded")
+
+        # Another caller takes the reservation first.
+        self.assertTrue(store.foreign_transition(
+            sw["id"], ("funded",), "claim_pending",
+            fields={"claim_txid": "aa" * 32}, event="foreign_claim_reserved",
+        ))
+
+        original = store.foreign_get
+        store.foreign_get = (
+            lambda swap_id: dict(stale) if swap_id == sw["id"] else original(swap_id)
+        )
+        try:
+            with self.assertRaises(swaps.SwapError) as ctx:
+                swaps.submit_foreign_claim(sw["id"], signed, foreign=self.foreign)
+        finally:
+            store.foreign_get = original
+        self.assertEqual(ctx.exception.status, 409)
+        # Nothing reached the wire: the escrow is still unspent.
+        self.assertIsNotNone(
+            self.foreign.escrow_outpoint(leg["funding_txid"], leg["funding_vout"])
+        )
+        after = store.foreign_get(sw["id"])
+        assert after is not None
+        self.assertEqual(after["status"], "claim_pending")
+
     def test_two_concurrent_claims_produce_exactly_one_broadcast(self):
         """The reservation is taken BEFORE the broadcast, so the loser never
         puts a second claim on the wire."""
