@@ -190,10 +190,15 @@ def p2sh_address(redeem_script: bytes, version: int = P2SH_VERSION) -> str:
     return b58check_encode(version, hash160(redeem_script))
 
 
-def p2pkh_script_pubkey_from_address(address: str) -> bytes:
-    version, h160 = b58check_decode(address)
-    if version != P2PKH_VERSION:
-        raise ValueError(f"not a mainnet MAZA P2PKH address (version byte {version})")
+def p2pkh_script_pubkey_from_address(address: str, version: int = P2PKH_VERSION) -> bytes:
+    """P2PKH scriptPubKey for `address`, which must carry `version`.
+
+    MAZA (50) is the default so every existing call site is unchanged; the
+    foreign legs pass their own chain's version byte.
+    """
+    got, h160 = b58check_decode(address)
+    if got != version:
+        raise ValueError(f"not a P2PKH address for version byte {version} (got {got})")
     return b"\x76\xa9" + encode_push(h160) + b"\x88\xac"
 
 
@@ -371,6 +376,33 @@ def serialize_raw_tx(
     return out
 
 
+def build_claim_tx(
+    escrow_txid: str,
+    escrow_vout: int,
+    escrow_value_sat: int,
+    claim_address: str,
+    fee_sat: int,
+    address_version: int = P2PKH_VERSION,
+) -> bytes:
+    """Unsigned claim spend of the HTLC output (scriptSig left empty).
+
+    The claim branch carries no CLTV, so the spend is final immediately:
+    nLockTime 0 and the maximum sequence. The signer fills the scriptSig with
+    <sig> <secret> OP_1 <redeemScript> -- see claim_script_sig for why the
+    selector sits immediately before the redeem push.
+    """
+    if fee_sat <= 0:
+        raise ValueError("fee must be positive")
+    value_out = escrow_value_sat - fee_sat
+    if value_out <= 0:
+        raise ValueError("escrow value does not cover the fee")
+    return serialize_raw_tx(
+        inputs=[(escrow_txid, escrow_vout, b"", 0xFFFFFFFF)],
+        outputs=[(value_out, p2pkh_script_pubkey_from_address(claim_address, address_version))],
+        locktime=0,
+    )
+
+
 def build_refund_tx(
     escrow_txid: str,
     escrow_vout: int,
@@ -379,6 +411,7 @@ def build_refund_tx(
     refund_address: str,
     fee_sat: int,
     locktime: int,
+    address_version: int = P2PKH_VERSION,
 ) -> bytes:
     """Unsigned refund spend of the HTLC output (scriptSig left empty for
     the wallet's signrawtransactionwithwallet). Sequence = 0xfffffffe and
@@ -390,7 +423,9 @@ def build_refund_tx(
         raise ValueError("escrow value does not cover the fee")
     return serialize_raw_tx(
         inputs=[(escrow_txid, escrow_vout, b"", _SEQUENCE_CLTV)],
-        outputs=[(value_out, p2pkh_script_pubkey_from_address(refund_address))],
+        outputs=[
+            (value_out, p2pkh_script_pubkey_from_address(refund_address, address_version))
+        ],
         locktime=locktime,
     )
 
