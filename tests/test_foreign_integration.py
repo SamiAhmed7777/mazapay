@@ -127,6 +127,25 @@ class TestAttach(ForeignLegTestCase):
         self.assertEqual(ctx.exception.status, 409)
 
 
+    def test_attach_on_an_unfunded_swap_is_refused(self):
+        sw = self._offer()
+        with self.assertRaises(swaps.SwapError) as ctx:
+            self._attach(sw["id"], refund_blocks=50)
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_claim_unsigned_on_an_unfunded_swap_is_refused(self):
+        sw = self._offer()
+        with self.assertRaises(swaps.SwapError) as ctx:
+            swaps.foreign_claim_unsigned(sw["id"], _foreign_dest(self.params))
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_submit_foreign_claim_on_an_unfunded_swap_is_refused(self):
+        sw = self._offer()
+        with self.assertRaises(swaps.SwapError) as ctx:
+            swaps.submit_foreign_claim(sw["id"], "00" * 32, foreign=self.foreign)
+        self.assertEqual(ctx.exception.status, 409)
+
+
 class TestForeignFunding(ForeignLegTestCase):
     def test_reconcile_adopts_the_counterparty_funding(self):
         sw = swaps.fund_swap(self._offer()["id"], chain=self.chain)

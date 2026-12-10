@@ -679,6 +679,11 @@ def attach_foreign_leg(
         raise SwapError("swap not found", 404)
     if row["status"] in ("expired_unfunded", "refunded", "claimed"):
         raise SwapError(f"swap is {row['status']}; no far leg can be attached", 409)
+    if row["status"] != "locked":
+        raise SwapError(
+            f"swap is {row['status']}; the far leg can be attached only once the MAZA leg is locked",
+            409,
+        )
     chain = chain or get_swap_chain()
     try:
         params = foreign_params_for(row["target_chain"])
@@ -893,14 +898,19 @@ def foreign_claim_unsigned(
     funding, an accept-role swap only after the counterparty has claimed our
     MAZA escrow and revealed it.
     """
+    swap = store.get_swap(swap_id)
+    if swap is None:
+        raise SwapError("swap not found", 404)
+    if swap["status"] not in ("locked", "claimed"):
+        raise SwapError(
+            f"swap is {swap['status']}; the far leg can only be claimed once the MAZA leg is locked or claimed",
+            409,
+        )
     row = store.foreign_get(swap_id)
     if row is None:
         raise SwapError("far leg not found", 404)
     if row["status"] != "funded":
         raise SwapError(f"far leg is {row['status']}, not funded", 409)
-    swap = store.get_swap(swap_id)
-    if swap is None:
-        raise SwapError("swap not found", 404)
     secret = swap.get("secret") or store.swap_secret_peek(swap_id)
     if not secret:
         raise SwapError("the far leg cannot be claimed until the preimage is known", 409)
@@ -934,14 +944,19 @@ def submit_foreign_claim(swap_id: str, signed_hex: str, foreign: Any = None) -> 
     caller can put a claim on the wire. The txid is known before broadcasting,
     so a lost response is reconcilable from chain rather than guessed at.
     """
+    swap = store.get_swap(swap_id)
+    if swap is None:
+        raise SwapError("swap not found", 404)
+    if swap["status"] not in ("locked", "claimed"):
+        raise SwapError(
+            f"swap is {swap['status']}; the far leg can only be claimed once the MAZA leg is locked or claimed",
+            409,
+        )
     row = store.foreign_get(swap_id)
     if row is None:
         raise SwapError("far leg not found", 404)
     if row["status"] != "funded":
         raise SwapError(f"far leg is {row['status']}, not funded", 409)
-    swap = store.get_swap(swap_id)
-    if swap is None:
-        raise SwapError("swap not found", 404)
     foreign = foreign or get_foreign_chain(row["target_chain"])
     try:
         verified = verify_foreign_claim(
