@@ -573,6 +573,10 @@ _ROUTES = [
     ("POST", re.compile(r"^/pay/([\w-]+)/checkout$"), "pay_checkout", False),
 ]
 
+# Atomic swaps attach their own routes; all token-gated (see swap_api).
+# Registered after `Handler` is defined (see the call below the class).
+from . import swap_api as _swap_api  # noqa: E402
+
 
 def _check_intake_caps(client_ip: str) -> None:
     """H-2 application caps on PUBLIC order creation.
@@ -1327,6 +1331,10 @@ class Handler(BaseHTTPRequestHandler):
         )
         paylinks.attach_order(link["id"], order["id"])
         self._json(201, order)
+
+
+# Swap handlers + routes attach here, once `Handler` exists.
+_swap_api.register(Handler, _ROUTES)
 
 
 class Server(ThreadingHTTPServer):

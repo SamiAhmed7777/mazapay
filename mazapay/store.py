@@ -70,6 +70,77 @@ CREATE TABLE IF NOT EXISTS links (
     expires_at TEXT NOT NULL,        -- created_at + MAZAPAY_LINK_TTL_DAYS
     idempotency_key TEXT UNIQUE      -- optional merchant-supplied key
 );
+CREATE TABLE IF NOT EXISTS sw_swaps (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,               -- 'offer' (secret generated here) | 'accept' (hash given)
+    target_chain TEXT NOT NULL,
+    cp_pubkey TEXT NOT NULL,          -- counterparty claim pubkey (hex)
+    refund_address TEXT NOT NULL,     -- wallet-owned MAZA P2PKH refund destination
+    refund_pubkey TEXT NOT NULL,      -- wallet pubkey backing the refund branch (hex)
+    secret_hash TEXT NOT NULL,        -- SHA-256 preimage hash (hex)
+    secret TEXT,                      -- preimage (hex) when known
+    amount TEXT NOT NULL,             -- Decimal as string (never float)
+    satoshis INTEGER NOT NULL,
+    redeem_hex TEXT NOT NULL,         -- HTLC redeem script
+    address TEXT NOT NULL,            -- derived MAZA P2SH escrow address
+    locktime INTEGER NOT NULL,        -- refund branch CLTV block height
+    funding_txid TEXT,
+    funding_height INTEGER,          -- block height of the funding tx (spend-scan floor)
+    escrow_vout INTEGER,
+    escrow_value_sat INTEGER,
+    scan_height INTEGER,             -- highest height already swept for a spend
+    status TEXT NOT NULL,             -- awaiting_funding | locked | claimed |
+                                      -- refund_uncertain | refunded | expired_unfunded
+    refund_txid TEXT,
+    refund_intent_json TEXT,          -- unsigned intent recorded BEFORE broadcast
+    created_ts REAL NOT NULL,
+    updated_ts REAL,
+    claimed_ts REAL,
+    refunded_ts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_sw_swaps_status ON sw_swaps(status);
+
+-- Offer-role preimages between escrow creation and funding. Deliberately a
+-- separate table: no API view reads it, and sw_swaps.secret stays NULL until
+-- the escrow is observed on chain, so "secret not exposed before funding" is
+-- still true of every surface that exists. Holding it here rather than in
+-- process memory is what lets a restart between create and fund still lock the
+-- swap WITH its preimage instead of stranding the escrow.
+-- Retention: a hold row exists ONLY while its swap is awaiting funding.
+-- It is deleted the moment the funding CAS is won (swaps._lock_from_funding)
+-- or the swap is expired unfunded (swaps.expire_unfunded). No API view reads
+-- this table, so no preimage ever reaches a client through it.
+CREATE TABLE IF NOT EXISTS sw_swap_secrets (
+    swap_id TEXT PRIMARY KEY,
+    secret TEXT NOT NULL,             -- preimage (hex)
+    created_ts REAL NOT NULL
+);
+-- The far (counterparty-chain) leg of a swap. One row per swap, keyed by
+-- swap_id: the MAZA leg lives in sw_swaps, this is the escrow on BTC/LTC/DOGE
+-- that uses the SAME secret hash. Nothing here is a private key -- the engine
+-- never holds a foreign key, it only watches, builds unsigned spends and
+-- verifies what a client signed.
+CREATE TABLE IF NOT EXISTS sw_swap_foreign (
+    swap_id TEXT PRIMARY KEY,
+    target_chain TEXT NOT NULL,
+    claim_pubkey TEXT NOT NULL,        -- OUR foreign pubkey: we claim this leg
+    refund_pubkey TEXT NOT NULL,       -- counterparty's foreign pubkey
+    redeem_hex TEXT NOT NULL,
+    address TEXT NOT NULL,
+    locktime INTEGER NOT NULL,         -- CLTV height on the FOREIGN chain
+    status TEXT NOT NULL,              -- awaiting_funding|funded|claim_pending|claim_uncertain|claimed|refunded
+    funding_txid TEXT,
+    funding_vout INTEGER,
+    funding_value_sat INTEGER,
+    funding_height INTEGER,
+    scan_height INTEGER,
+    claim_txid TEXT,                   -- known before broadcast
+    claim_address TEXT,
+    created_ts REAL NOT NULL,
+    updated_ts REAL NOT NULL,
+    claimed_ts REAL,
+    refunded_ts REAL
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -685,3 +756,253 @@ def flip_link_status(
         if won:
             append_audit(conn, "link", link_id, event, {"to": to_status})
     return won
+
+
+# --- atomic swaps ------------------------------------------------------------
+# The swap engine never trusts a caller to describe its own escrow: the
+# redeem script, address and locktime are written once at creation and every
+# later write goes through swap_transition's compare-and-set, so two racing
+# reconcilers can never both drive a swap to refunded or both claim it.
+
+_SWAP_COLUMNS = frozenset(
+    {
+        "role", "target_chain", "cp_pubkey", "refund_address", "refund_pubkey",
+        "secret_hash", "secret", "amount", "satoshis", "redeem_hex", "address",
+        "locktime", "funding_txid", "funding_height", "escrow_vout",
+        "escrow_value_sat", "scan_height", "status", "refund_txid",
+        "refund_intent_json", "created_ts", "updated_ts", "claimed_ts",
+        "refunded_ts",
+    }
+)
+
+
+def create_swap(fields: Dict[str, Any]) -> Dict[str, Any]:
+    unknown = [k for k in fields if k not in _SWAP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown swap columns: {unknown}")
+    row = dict(fields)
+    row.setdefault("created_ts", time.time())
+    row.setdefault("status", "awaiting_funding")
+    swap_id = _new_id("swp")
+    cols = ", ".join(["id"] + list(row))
+    marks = ", ".join("?" for _ in range(len(row) + 1))
+    with db() as conn:
+        conn.execute(
+            f"INSERT INTO sw_swaps ({cols}) VALUES ({marks})",
+            (swap_id, *row.values()),
+        )
+        append_audit(conn, "swap", swap_id, "created", {"status": row["status"]})
+    return get_swap(swap_id)  # type: ignore[return-value]
+
+
+def get_swap(swap_id: str) -> Optional[Dict[str, Any]]:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM sw_swaps WHERE id=?", (swap_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_swaps(status: Optional[str] = None) -> List[Dict[str, Any]]:
+    with db() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM sw_swaps WHERE status=? ORDER BY created_ts DESC", (status,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM sw_swaps ORDER BY created_ts DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_swap(swap_id: str, fields: Dict[str, Any], event: str) -> None:
+    """Non-status field write (scan cursors, funding facts). Audited."""
+    if not fields:
+        return
+    unknown = [k for k in fields if k not in _SWAP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown swap columns: {unknown}")
+    fields = {**fields, "updated_ts": time.time()}
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with db() as conn:
+        conn.execute(f"UPDATE sw_swaps SET {cols} WHERE id=?", (*fields.values(), swap_id))
+        append_audit(conn, "swap", swap_id, event, fields)
+
+
+def swap_transition(
+    swap_id: str,
+    from_statuses: Tuple[str, ...],
+    to_status: str,
+    fields: Optional[Dict[str, Any]] = None,
+    event: str = "transition",
+) -> bool:
+    """Atomic compare-and-set on swap status across a SET of source states.
+
+    Accepting a tuple (not a single status) is deliberate: a swap that is
+    either 'locked' or already 'refund_uncertain' must still be drivable to
+    'refunded' by exactly one caller.
+    """
+    fields = dict(fields or {})
+    unknown = [k for k in fields if k not in _SWAP_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown swap columns: {unknown}")
+    fields["updated_ts"] = time.time()
+    cols = ", ".join(["status=?"] + [f"{k}=?" for k in fields])
+    placeholders = ", ".join("?" for _ in from_statuses)
+    with db() as conn:
+        cur = conn.execute(
+            f"UPDATE sw_swaps SET {cols} WHERE id=? AND status IN ({placeholders})",
+            (to_status, *fields.values(), swap_id, *from_statuses),
+        )
+        won = cur.rowcount == 1
+        if won:
+            append_audit(
+                conn,
+                "swap",
+                swap_id,
+                event,
+                {"from": list(from_statuses), "to": to_status, **fields},
+            )
+    return won
+
+
+def swap_secret_put(swap_id: str, secret_hex: str) -> None:
+    """Hold an offer-role preimage durably until the escrow is funded.
+
+    The audit row records that a secret is held, never the secret itself.
+    """
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO sw_swap_secrets (swap_id, secret, created_ts)"
+            " VALUES (?,?,?)",
+            (swap_id, secret_hex, time.time()),
+        )
+        append_audit(conn, "swap", swap_id, "secret_held", {})
+
+
+def swap_secret_peek(swap_id: str) -> Optional[str]:
+    """Read the held preimage without removing it (a lost CAS must not eat it)."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT secret FROM sw_swap_secrets WHERE swap_id=?", (swap_id,)
+        ).fetchone()
+    return row["secret"] if row else None
+
+
+def swap_secret_delete(swap_id: str) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM sw_swap_secrets WHERE swap_id=?", (swap_id,))
+        append_audit(conn, "swap", swap_id, "secret_released", {})
+
+
+def swaps_needing_watch() -> List[Dict[str, Any]]:
+    """Swaps the reconciler must keep scanning: funded and not yet terminal."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM sw_swaps WHERE status IN"
+            " ('locked','refund_uncertain','refund_signing','funding_reserved')"
+            " ORDER BY created_ts ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --- far (counterparty-chain) leg -------------------------------------------
+# Same discipline as sw_swaps: identity fields (redeem script, address,
+# locktime) are written once at attach time, and every later status change is a
+# compare-and-set so two reconcilers can never both claim one far leg.
+
+_FOREIGN_COLUMNS = frozenset(
+    {
+        "swap_id", "target_chain", "claim_pubkey", "refund_pubkey", "redeem_hex",
+        "address", "locktime", "status", "funding_txid", "funding_vout",
+        "funding_value_sat", "funding_height", "scan_height", "claim_txid",
+        "claim_address", "created_ts", "updated_ts", "claimed_ts", "refunded_ts",
+    }
+)
+
+
+def foreign_create(fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Attach a far leg. Returns None when the swap already has one."""
+    unknown = [k for k in fields if k not in _FOREIGN_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown foreign-leg columns: {unknown}")
+    row = dict(fields)
+    now = time.time()
+    row.setdefault("created_ts", now)
+    row.setdefault("updated_ts", now)
+    row.setdefault("status", "awaiting_funding")
+    cols = ", ".join(row)
+    marks = ", ".join("?" for _ in row)
+    with db() as conn:
+        cur = conn.execute(
+            f"INSERT OR IGNORE INTO sw_swap_foreign ({cols}) VALUES ({marks})",
+            tuple(row.values()),
+        )
+        if cur.rowcount != 1:
+            return None
+        append_audit(conn, "swap_foreign", row["swap_id"], "attached", {"status": row["status"]})
+    return foreign_get(row["swap_id"])
+
+
+def foreign_get(swap_id: str) -> Optional[Dict[str, Any]]:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM sw_swap_foreign WHERE swap_id=?", (swap_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def foreign_update(swap_id: str, fields: Dict[str, Any], event: str) -> None:
+    """Non-status write (scan cursors, funding facts). Audited."""
+    if not fields:
+        return
+    unknown = [k for k in fields if k not in _FOREIGN_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown foreign-leg columns: {unknown}")
+    fields = {**fields, "updated_ts": time.time()}
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with db() as conn:
+        conn.execute(
+            f"UPDATE sw_swap_foreign SET {cols} WHERE swap_id=?", (*fields.values(), swap_id)
+        )
+        append_audit(conn, "swap_foreign", swap_id, event, fields)
+
+
+def foreign_transition(
+    swap_id: str,
+    from_statuses: Tuple[str, ...],
+    to_status: str,
+    fields: Optional[Dict[str, Any]] = None,
+    event: str = "transition",
+) -> bool:
+    """Atomic compare-and-set on far-leg status across a SET of source states."""
+    fields = dict(fields or {})
+    unknown = [k for k in fields if k not in _FOREIGN_COLUMNS]
+    if unknown:
+        raise ValueError(f"unknown foreign-leg columns: {unknown}")
+    fields["updated_ts"] = time.time()
+    cols = ", ".join(["status=?"] + [f"{k}=?" for k in fields])
+    placeholders = ", ".join("?" for _ in from_statuses)
+    with db() as conn:
+        cur = conn.execute(
+            f"UPDATE sw_swap_foreign SET {cols} WHERE swap_id=? AND status IN ({placeholders})",
+            (to_status, *fields.values(), swap_id, *from_statuses),
+        )
+        won = cur.rowcount == 1
+        if won:
+            append_audit(
+                conn,
+                "swap_foreign",
+                swap_id,
+                event,
+                {"from": list(from_statuses), "to": to_status, **fields},
+            )
+    return won
+
+
+def foreign_legs_needing_watch() -> List[Dict[str, Any]]:
+    """Far legs the reconciler must keep scanning: attached and not terminal."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM sw_swap_foreign WHERE status IN"
+            " ('awaiting_funding','funded','claim_pending','claim_uncertain')"
+            " ORDER BY created_ts ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]

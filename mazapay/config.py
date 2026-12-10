@@ -56,6 +56,22 @@ WATCH_INTERVAL_SECONDS = _int("MAZAPAY_WATCH_INTERVAL", 10)
 # A dedicated bridge wallet keeps this cheap; the residual limit (a broadcast
 # older than the window) is disclosed in the README.
 TX_SCAN_LIMIT = _int("MAZAPAY_TX_SCAN_LIMIT", 1000)
+# Swaps: the refund branch is a CLTV BLOCK HEIGHT (current tip + window), and
+# the refund spend's fee is explicit satoshis — the raw transaction is built
+# here and only signed by the wallet, so the fee must be stated up front.
+SWAP_REFUND_BLOCKS = _int("MAZAPAY_SWAP_REFUND_BLOCKS", 288)
+SWAP_FEE_SAT = _int("MAZAPAY_SWAP_FEE_SAT", 20000)
+# Blocks swept per reconcile tick when hunting for the counterparty's claim.
+# Bounded so one tick can never stall a request thread on a long backlog.
+SWAP_SCAN_BLOCKS_PER_TICK = _int("MAZAPAY_SWAP_SCAN_BLOCKS_PER_TICK", 64)
+# Confirmations required on the escrow funding before the swap counts as locked.
+SWAP_FUNDING_CONFIRMATIONS = _int("MAZAPAY_SWAP_FUNDING_CONFIRMATIONS", 1)
+# Chains the engine will quote against. MAZA is always the local leg.
+SWAP_TARGET_CHAINS = ("BTC", "LTC", "DOGE")
+# A swap that is created and never funded protects nothing: the escrow does
+# not exist, so the held preimage is pure exposure. After this many seconds
+# in awaiting_funding the swap is expired and the preimage is destroyed.
+SWAP_UNFUNDED_TTL_S = _int("MAZAPAY_SWAP_UNFUNDED_TTL_S", 86400)
 # Empty MAZAPAY_MAZAD_RPC => MockChain (prototype/demo mode). Real mode points at
 # the canonical maza wallet RPC (MazaCoin/maza v0.16.3, Bitcoin Core fork) —
 # use the rpcport from the wallet's maza.conf.
@@ -145,3 +161,10 @@ CASH_DISBURSEMENT_COLUMNS = [
 MIP_DEFAULT_BANK_CODE = os.environ.get("MAZAPAY_MIP_BANK_CODE", "CMAZA")
 MIP_DEFAULT_GL_ACCOUNT = os.environ.get("MAZAPAY_MIP_GL_ACCOUNT", "10100")
 MIP_CURRENCY_CODE = os.environ.get("MAZAPAY_MIP_CURRENCY", "USD")
+
+# --- far (counterparty-chain) leg ------------------------------------------
+# Wall-clock, not blocks: the two legs live on chains with different block
+# times, so the deadline ordering between them can only be compared in seconds.
+SWAP_MAZA_BLOCK_S = 120          # MazaCoin nPowTargetSpacing (chainparams.cpp)
+SWAP_FOREIGN_REFUND_S = 86_400   # default far-leg refund window (24h)
+SWAP_LEG_SAFETY_MARGIN_S = 3_600  # gap required between the two refund deadlines
