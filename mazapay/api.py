@@ -93,6 +93,7 @@ _ASSETS = {
 # not a per-request disk read (and a missing file fails at first use, not at
 # import time, so the rest of the API keeps serving).
 _ASSET_CACHE: Dict[str, bytes] = {}
+_INVOICE_LOCK = threading.Lock()
 _ASSET_CACHE_LOCK = threading.Lock()
 
 
@@ -566,6 +567,9 @@ _ROUTES = [
     ("POST", re.compile(r"^/watch$"), "watch_post", True),
     ("GET", re.compile(r"^/export/mip$"), "export_get", True),
     ("GET", re.compile(r"^/admin$"), "admin_get", True),
+    # Separate invoice-only credential checked in each handler before data access.
+    ("POST", re.compile(r"^/merchant/invoices$"), "invoice_post", False),
+    ("GET", re.compile(r"^/merchant/invoices/([A-Za-z0-9_-]+)$"), "invoice_get", False),
     ("POST", re.compile(r"^/links$"), "links_post", True),
     ("GET", re.compile(r"^/links$"), "links_get", True),
     ("POST", re.compile(r"^/links/([\w-]+)/deactivate$"), "link_deactivate", True),
@@ -1244,6 +1248,58 @@ class Handler(BaseHTTPRequestHandler):
         proto = self.headers.get("X-Forwarded-Proto", "http")
         return f"{proto}://{host}/pay/{link_id}"
 
+    def _merchant_auth(self) -> str:
+        token = config.MERCHANT_TOKEN
+        if not token or not config.API_TOKEN or token == config.API_TOKEN:
+            raise ApiError(503, "configure separate operator and merchant credentials")
+        supplied = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+            raise ApiError(401, "merchant credential required")
+        return get_chain()[1]
+
+    def _invoice_post(self) -> None:
+        mode = self._merchant_auth()
+        body = self._body()
+        if body.get("chain_mode") != mode:
+            raise ApiError(409, "merchant chain mode mismatch")
+        amount = body.get("usd_amount")
+        if not isinstance(amount, str) or not re.fullmatch(r"[0-9]{1,12}(?:[.][0-9]{1,2})?", amount):
+            raise ApiError(400, "expected USD as a decimal string with at most two places")
+        usd = _usd_amount(amount)
+        memo = _str_field(body.get("memo"), "memo")
+        key = _str_field(body.get("idempotency_key"), "idempotency_key")
+        if usd > config.MAX_ORDER_USD or len(memo) > paylinks.MAX_MEMO_CHARS:
+            raise ApiError(400, "invoice amount or memo exceeds limit")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", key):
+            raise ApiError(400, "a unique invoice reference is required")
+        link, created = paylinks.create_link(usd.quantize(Decimal("0.01")), memo,
+                                            "merchant:" + mode + ":" + key)
+        if Decimal(link["usd_amount"]) != usd or link["memo"] != memo:
+            raise ApiError(409, "invoice reference already used for different terms")
+        self._invoice_reply(link, mode, 201 if created else 200)
+
+    def _invoice_get(self, link_id: str) -> None:
+        mode = self._merchant_auth()
+        link = paylinks.get_link(link_id)
+        if not link or not (link.get("idempotency_key") or "").startswith("merchant:" + mode + ":"):
+            raise ApiError(404, "invoice not found")
+        self._invoice_reply(link, mode, 200)
+
+    def _invoice_reply(self, link, mode, code):
+        result = paylinks.link_public(link, self._pay_url(link["id"]))
+        result.update(chain_mode=mode, confirmations_required=config.CONFIRMATIONS_REQUIRED,
+                      confirmations=0, txid=None, order_status=None, paid=False)
+        if link["order_id"]:
+            order = store.get_order(link["order_id"])
+            if (not order or order["kind"] != "in"
+                    or Decimal(str(order["usd_amount"])) != Decimal(link["usd_amount"])):
+                raise ApiError(409, "invoice needs manual reconciliation")
+            depth = int(order.get("confirmations") or 0)
+            result.update(order_status=order["status"], confirmations=depth, txid=order.get("txid"),
+                          paid=link["status"] == "paid" and order["status"] in ("paid", "settled")
+                          and depth >= max(1, config.CONFIRMATIONS_REQUIRED))
+        self._json(code, result)
+
     def _links_post(self) -> None:
         body = self._body()
         usd_raw = body.get("usd_amount")
@@ -1266,6 +1322,8 @@ class Handler(BaseHTTPRequestHandler):
                 400, f"memo must be at most {paylinks.MAX_MEMO_CHARS} characters"
             )
         idem = _str_field(body.get("idempotency_key", ""), "idempotency_key") or None
+        if idem and idem.startswith("merchant:"):
+            raise ApiError(400, "reserved reference prefix")
         link, created = paylinks.create_link(usd, memo, idem)
         # Same idempotency_key returns the same link with 200, not 201.
         self._json(
@@ -1320,6 +1378,27 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(
                 409, f"this payment link is {link['status']}; new orders are not accepted"
             )
+        reference = link.get("idempotency_key") or ""
+        if reference.startswith("merchant:"):
+            if not reference.startswith("merchant:" + get_chain()[1] + ":"):
+                raise ApiError(409, "invoice chain mode changed")
+            # A double-click or page refresh must show the same receiving address.
+            with _INVOICE_LOCK:
+                current = paylinks.get_link(link_id)
+                if not current or current["status"] != "active":
+                    raise ApiError(409, "invoice unavailable")
+                if not current["order_id"]:
+                    client_ip = self._client_ip()
+                    _check_intake_caps(client_ip)
+                    order = create_order(current["usd_amount"], paylinks.order_ref(current),
+                                         client_ip=client_ip)
+                    store.set_link_order(link_id, order["id"])
+                    current = paylinks.get_link(link_id)
+                bound = store.get_order(current["order_id"])
+                if current["status"] != "active" or not bound or bound["status"] != "awaiting":
+                    raise ApiError(409, "invoice quote closed, contact the merchant")
+                bound["chain_mode"] = get_chain()[1]
+            return self._json(200, bound)
         client_ip = self._client_ip()
         _check_intake_caps(client_ip)
         order = create_order(

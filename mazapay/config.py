@@ -145,3 +145,6 @@ CASH_DISBURSEMENT_COLUMNS = [
 MIP_DEFAULT_BANK_CODE = os.environ.get("MAZAPAY_MIP_BANK_CODE", "CMAZA")
 MIP_DEFAULT_GL_ACCOUNT = os.environ.get("MAZAPAY_MIP_GL_ACCOUNT", "10100")
 MIP_CURRENCY_CODE = os.environ.get("MAZAPAY_MIP_CURRENCY", "USD")
+
+# Optional, distinct from the operator credential. Only two invoice routes accept it.
+MERCHANT_TOKEN = os.environ.get("MAZAPAY_MERCHANT_TOKEN", "")

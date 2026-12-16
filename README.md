@@ -276,3 +276,23 @@ documentary (authorised, never broadcast); money is `Decimal` end to end.
 ## License
 
 MIT
+
+## Invoice-only access for MCP and WooCommerce
+
+Set a separate random MAZAPAY_MERCHANT_TOKEN alongside MAZAPAY_API_TOKEN.
+Give clients only the merchant token. One bridge is one merchant trust boundary.
+Keep mock and RPC databases and credentials separate. Use HTTPS outside loopback.
+
+With that bearer token, POST /merchant/invoices with a JSON body like
+
+```json
+{"usd_amount":"250.00","memo":"Plumbing services","idempotency_key":"job-2026-42","chain_mode":"mock"}
+```
+
+Repeat the same reference and terms to recover the same link. Changed terms
+return HTTP 409. Use GET /merchant/invoices/{link_id} for a receipt. The hosted
+/pay/{link_id} page starts a quote when opened by the buyer and reuses its
+address. An expired quote needs merchant review. Use a new reference only after
+reconciling outstanding payments. The watcher records the confirmation threshold
+met, not a continuously updated block depth. Existing deposit alerts continue
+to work. Mock payments are simulations. RPC requires a separately verified node.
