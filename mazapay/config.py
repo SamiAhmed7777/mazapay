@@ -168,3 +168,7 @@ MIP_CURRENCY_CODE = os.environ.get("MAZAPAY_MIP_CURRENCY", "USD")
 SWAP_MAZA_BLOCK_S = 120          # MazaCoin nPowTargetSpacing (chainparams.cpp)
 SWAP_FOREIGN_REFUND_S = 86_400   # default far-leg refund window (24h)
 SWAP_LEG_SAFETY_MARGIN_S = 3_600  # gap required between the two refund deadlines
+
+# Optional, distinct from the operator credential. Only two invoice routes accept it.
+MERCHANT_TOKEN = os.environ.get("MAZAPAY_MERCHANT_TOKEN", "")
+
