@@ -351,6 +351,38 @@ class TestPaymentLinks(unittest.TestCase):
         self.assertEqual(len(ids), 3)
 
     # -- buyer flow respects the existing intake caps ------------------------------
+    def test_merchant_invoice(self):
+        old = config.MERCHANT_TOKEN
+        self.addCleanup(setattr, config, "MERCHANT_TOKEN", old)
+        config.MERCHANT_TOKEN = token = uuid.uuid4().hex
+        path = "/merchant/invoices"
+        body = dict(usd_amount="250.00", memo="Plumbing services",
+                    idempotency_key=uuid.uuid4().hex, chain_mode="mock")
+        self.assertEqual(self._req("POST", path, body, token=None)[0], 401)
+        self.assertEqual(self._req("POST", path, dict(body, chain_mode="rpc"), token)[0], 409)
+        self.assertEqual(self._req("GET", "/links", token=token)[0], 401)
+        self.assertEqual(self._req("POST", path, dict(body, usd_amount="1.001"), token)[0], 400)
+        code, invoice = self._req("POST", path, body, token)
+        self.assertEqual(code, 201, invoice)
+        lid = invoice["link_id"]
+        self.assertFalse(invoice["paid"])
+        self.assertEqual(self._req("POST", path, body, token)[1]["link_id"], lid)
+        self.assertEqual(self._req("POST", path, dict(body, memo="other"), token)[0], 409)
+        get = path + "/" + lid
+        self.assertEqual(self._req("GET", get, token=None)[0], 401)
+        with ThreadPoolExecutor(3) as pool:
+            orders = list(pool.map(lambda _: self._req("POST", f"/pay/{lid}/checkout", {}, None)[1],
+                                   range(3)))
+        self.assertEqual(len({o["id"] for o in orders}), 1)
+        oid = orders[0]["id"]
+        self.assertEqual(self._req("GET", get, token=token)[1]["order_id"], oid)
+        self._req("POST", f"/orders/{oid}/simulate_payment", {})
+        self._req("POST", "/watch", {})
+        result = self._req("GET", get, token=token)[1]
+        self.assertTrue(result["paid"], result)
+        self.assertEqual(result["chain_mode"], "mock")
+        self.assertEqual(result["confirmations"], config.CONFIRMATIONS_REQUIRED)
+
     def test_checkout_respects_existing_intake_caps(self):
         link = self._make_link("1.00", "caps")
         lid = link["link_id"]
